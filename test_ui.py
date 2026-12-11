@@ -1,0 +1,202 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMessageBox, QTabWidget
+
+from unturned_translator.app import MainWindow
+from unturned_translator.comparison_page import ComparisonPage
+from unturned_translator.core.dat import read_dat
+from unturned_translator.manual_page import ManualPage
+from unturned_translator.workshop_page import ClearChineseDialog, WorkshopPage
+
+
+class WorkflowUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_workshop_folder_tree_filter_and_jump_to_manual_partial_save(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ws = root / "workshop"
+            (ws / "Items" / "Guns" / "Rifle").mkdir(parents=True)
+            (ws / "NPCs" / "Talk").mkdir(parents=True)
+            (ws / "Items" / "Guns" / "Rifle" / "English.dat").write_text(
+                "Name Rifle\nDescription Good rifle.\n", encoding="utf-8"
+            )
+            (ws / "NPCs" / "Talk" / "English.dat").write_text("Message_0 Hello\n", encoding="utf-8")
+            (ws / "NPCs" / "Talk" / "Schinese.dat").write_text("Message_0 Hello\n", encoding="utf-8")
+
+            settings = QSettings(str(root / "state.ini"), QSettings.Format.IniFormat)
+            tabs = QTabWidget()
+            manual = ManualPage(settings=settings)
+            batch = WorkshopPage(manual, tabs, settings=settings)
+            tabs.addTab(batch, "批量处理")
+            tabs.addTab(manual, "人工汉化")
+
+            batch.workshop_path.setText(str(ws))
+            batch.scan()
+            self.assertEqual(batch.table.rowCount(), 2)
+
+            # Filter to untranslated placeholder -> only NPCs/Talk
+            batch.status_filter.setCurrentIndex(batch.status_filter.findData("untranslated_placeholder"))
+            self.assertEqual(batch.table.rowCount(), 1)
+            self.assertIn("Talk", batch.table.item(0, 1).text())
+
+            # Reset filter & select Items folder in tree -> only Rifle shown
+            batch.status_filter.setCurrentIndex(0)
+            root_node = batch.folder_tree.topLevelItem(0)
+            items_node = next(
+                root_node.child(i) for i in range(root_node.childCount()) if root_node.child(i).text(0).startswith("Items")
+            )
+            batch.folder_tree.setCurrentItem(items_node)
+            self.assertEqual(batch.table.rowCount(), 1)
+            self.assertIn("Rifle", batch.table.item(0, 1).text())
+
+            # Click col 0 to check and jump to manual page
+            batch.show()
+            self.app.processEvents()
+            rect = batch.table.visualItemRect(batch.table.item(0, 0))
+            QTest.mouseClick(batch.table.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+            self.assertEqual(batch.table.item(0, 0).checkState(), Qt.CheckState.Checked)
+
+            batch.open_in_manual()
+            self.assertIs(tabs.currentWidget(), manual)
+            # Partial save (Plan A): fill only Name, leave Description empty
+            manual.entries.setCurrentCell(0, 0)
+            manual.translation_text.setPlainText("步枪")
+            self.assertTrue(manual.save_current())
+            saved = read_dat(ws / "Items" / "Guns" / "Rifle" / "Schinese.dat")
+            self.assertEqual(list(saved.by_key()), ["name"])
+            self.assertEqual(saved.by_key()["name"].value, "步枪")
+
+            # Batch table automatically refreshed to 部分翻译 (1/2)
+            self.assertEqual(batch.table.item(0, 2).text(), "部分翻译")
+            self.assertEqual(batch.table.item(0, 3).text(), "1/2")
+
+            batch.close()
+            manual.close()
+
+    def test_comparison_copy_and_route_to_batch_tree_and_manual(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old, new = root / "old", root / "new"
+            for rel, old_en, old_zh, new_en, new_zh in (
+                ("Items/Same", "Name Apple\n", "Name 苹果\n", "Name Apple\n", None),
+                ("Objects/Placeholder", "Name Decal\n", "Name Decal\n", "Name Decal\n", None),
+                (
+                    "Items/Mod",
+                    "Name Gun\nDescription Old 12g\n",
+                    "Name 牛鲨\nDescription 旧12号\n",
+                    "Name Gun\nDescription New 20g\n",
+                    "Name 公牛鲨\nDescription 新版12号\n",
+                ),
+                ("NPCs/Added", None, None, "Message_0 Hi\n", None),
+            ):
+                if old_en is not None:
+                    (old / rel).mkdir(parents=True, exist_ok=True)
+                    (old / rel / "English.dat").write_text(old_en, encoding="utf-8")
+                if old_zh is not None:
+                    (old / rel).mkdir(parents=True, exist_ok=True)
+                    (old / rel / "Schinese.dat").write_text(old_zh, encoding="utf-8")
+                (new / rel).mkdir(parents=True, exist_ok=True)
+                (new / rel / "English.dat").write_text(new_en, encoding="utf-8")
+                if new_zh is not None:
+                    (new / rel / "Schinese.dat").write_text(new_zh, encoding="utf-8")
+
+            settings = QSettings(str(root / "ui.ini"), QSettings.Format.IniFormat)
+            tabs = QTabWidget()
+            manual = ManualPage(settings=settings)
+            batch = WorkshopPage(manual, tabs, settings=settings)
+            compare = ComparisonPage(manual, batch, tabs, settings=settings)
+            tabs.addTab(batch, "批量处理")
+            tabs.addTab(manual, "人工汉化")
+            tabs.addTab(compare, "版本对照")
+
+            compare.old_path.setText(str(old))
+            compare.new_path.setText(str(new))
+            compare._compare()
+            self.assertEqual(compare.results.topLevelItemCount(), 4)
+
+            # One-click copy skips placeholder and copies only Items/Same
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                compare._copy_old_translations()
+            self.assertTrue((new / "Items" / "Same" / "Schinese.dat").is_file())
+            self.assertFalse((new / "Objects" / "Placeholder" / "Schinese.dat").exists())
+
+            # Filter to translatable updates and send to WorkshopPage
+            compare.filter_combo.setCurrentIndex(compare.filter_combo.findData("to_translate"))
+            self.assertEqual(compare.results.topLevelItemCount(), 2)
+            compare._send_to_workshop()
+            self.assertIs(tabs.currentWidget(), batch)
+            self.assertFalse(batch.banner_card.isHidden())
+            self.assertEqual(batch.table.rowCount(), 2)
+            # Tree should only include Items and NPCs, not Objects
+            root_node = batch.folder_tree.topLevelItem(0)
+            top_dirs = {root_node.child(i).text(0).split(" ")[0] for i in range(root_node.childCount())}
+            self.assertEqual(top_dirs, {"Items", "NPCs"})
+
+            # Jump to ManualPage from comparison (select Items/Mod)
+            tabs.setCurrentWidget(compare)
+            compare.search_input.setText("Mod")
+            compare.results.setCurrentItem(compare.results.topLevelItem(0))
+            compare._send_to_manual()
+            self.assertIs(tabs.currentWidget(), manual)
+            # Auto-selected changed Description row, showing old English, old Chinese, and distinct new Chinese
+            self.assertEqual(manual.entries.currentRow(), 1)
+            self.assertFalse(manual.review_panel.isHidden())
+            self.assertEqual(manual.old_english_text.toPlainText(), "Old 12g")
+            self.assertEqual(manual.old_chinese_text.toPlainText(), "旧12号")
+            self.assertFalse(manual.new_chinese_ref_box.isHidden())
+            self.assertEqual(manual.new_chinese_ref_text.toPlainText(), "新版12号")
+
+            manual._use_old_chinese()
+            self.assertEqual(manual.translation_text.toPlainText(), "旧12号")
+            manual.translation_text.setPlainText("已修订20号")
+            self.assertTrue(manual.save_current())
+            self.assertEqual(
+                read_dat(new / "Items" / "Mod" / "Schinese.dat").by_key()["description"].value,
+                "已修订20号",
+            )
+
+            compare.close()
+            batch.close()
+            manual.close()
+
+    def test_main_window_responsive_resize_and_clear_dialog(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ws = root / "pack"
+            (ws / "SubA").mkdir(parents=True)
+            (ws / "SubB").mkdir(parents=True)
+            (ws / "SubA" / "English.dat").write_text("Name A\n", encoding="utf-8")
+            (ws / "SubA" / "Schinese.dat").write_text("Name 甲\n", encoding="utf-8")
+            (ws / "SubB" / "English.dat").write_text("Name B\n", encoding="utf-8")
+            (ws / "SubB" / "Schinese.dat").write_text("Name 乙\n", encoding="utf-8")
+
+            settings = QSettings(str(root / "win.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            self.assertEqual(win.tabs.count(), 3)
+            win.show()
+            win.resize(780, 540)
+            self.app.processEvents()
+            win.resize(1360, 820)
+            self.app.processEvents()
+
+            dialog = ClearChineseDialog(win, ws, Path("SubA"))
+            self.assertEqual(len(dialog.targets), 1)
+            dialog.radio_all.setChecked(True)
+            self.assertEqual(len(dialog.targets), 2)
+            dialog.close()
+            win.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

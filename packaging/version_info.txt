@@ -1,0 +1,31 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 0, 0, 0),
+    prodvers=(1, 0, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '080404B0',
+          [
+            StringStruct('CompanyName', 'unturned-zh-tool'),
+            StringStruct('FileDescription', '未转变者汉化工具 (Unturned Workshop Localization Tool)'),
+            StringStruct('FileVersion', '1.0.0'),
+            StringStruct('InternalName', 'unturned-zh-tool'),
+            StringStruct('OriginalFilename', '未转变者汉化_v1.0.0.exe'),
+            StringStruct('ProductName', '未转变者汉化'),
+            StringStruct('ProductVersion', '1.0.0'),
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)

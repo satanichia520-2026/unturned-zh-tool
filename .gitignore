@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+drafts/
+*.bak
+*.bak[0-9]*
+*.xlsx
+build/
+dist/
+Icons/

@@ -1,0 +1,843 @@
+"""Batch workspace with folder tree, translation filters, Excel export/import, and Schinese cleanup."""
+
+from __future__ import annotations
+
+from collections import Counter
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QSettings, Qt
+from PySide6.QtGui import QBrush, QColor
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QRadioButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .core.comparison import FileDifference
+from .core.excel import (
+    EXCEL_COLUMNS,
+    apply_xlsx_import,
+    export_entries_to_xlsx,
+    plan_xlsx_import,
+)
+from .core.workshop import (
+    TranslationStatus,
+    WorkshopEntry,
+    delete_schinese_files,
+    find_schinese_files,
+    inspect_workshop_file,
+    scan_workshop_entries,
+)
+from .manual_page import ManualQueueItem
+from .ui_style import FlowLayout, make_button, make_card
+
+
+_STATUS_FILTERS = (
+    ("all", "全部状态"),
+    ("untranslated_all", "未翻译（含英文占位）"),
+    ("untranslated_missing", "未翻译（无中文文件）"),
+    ("untranslated_placeholder", "未翻译（仅英文占位）"),
+    ("partial", "部分翻译"),
+    ("translated", "已翻译"),
+    ("needs_check", "需核对"),
+)
+
+
+class ExcelExportDialog(QDialog):
+    def __init__(
+        self,
+        parent: QWidget | None,
+        *,
+        checked_count: int,
+        visible_count: int,
+        has_review_context: bool,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("导出到 Excel (.xlsx)")
+        self.resize(460, 440)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        # Scope
+        scope_box = QGroupBox("导出文件范围")
+        scope_layout = QVBoxLayout(scope_box)
+        self.scope_checked = QRadioButton(f"仅导出已勾选的文件（{checked_count} 个）")
+        self.scope_visible = QRadioButton(f"导出当前筛选列表全部文件（{visible_count} 个）")
+        if checked_count > 0:
+            self.scope_checked.setChecked(True)
+        else:
+            self.scope_checked.setEnabled(False)
+            self.scope_visible.setChecked(True)
+        scope_layout.addWidget(self.scope_checked)
+        scope_layout.addWidget(self.scope_visible)
+
+        # Row filter
+        row_box = QGroupBox("导出条目内容")
+        row_layout = QVBoxLayout(row_box)
+        self.row_filter = QComboBox()
+        self.row_filter.addItem("全部非空条目", "all")
+        self.row_filter.addItem("仅未翻译条目", "untranslated")
+        self.row_filter.addItem("仅已翻译条目", "translated")
+        if has_review_context:
+            self.row_filter.addItem("仅版本对照修改/新增条目", "changed_or_added")
+        row_layout.addWidget(self.row_filter)
+
+        # Column picker
+        col_box = QGroupBox("选择导出列（保留“相对路径、键名、中文译文”即可直接导回）")
+        col_layout = QVBoxLayout(col_box)
+        self.column_checks: dict[str, QCheckBox] = {}
+        default_checked = {"relative_path", "key", "english", "chinese", "entry_status"}
+        if has_review_context:
+            default_checked |= {"old_english", "old_chinese"}
+        for code, label, _required in EXCEL_COLUMNS:
+            if code in {"old_english", "old_chinese"} and not has_review_context:
+                continue
+            cb = QCheckBox(label)
+            cb.setChecked(code in default_checked)
+            self.column_checks[code] = cb
+            col_layout.addWidget(cb)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("选择导出位置…")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout.addWidget(scope_box)
+        layout.addWidget(row_box)
+        layout.addWidget(col_box)
+        layout.addWidget(buttons)
+
+    def selected_scope(self) -> str:
+        return "checked" if self.scope_checked.isChecked() else "visible"
+
+    def selected_row_filter(self) -> str:
+        return str(self.row_filter.currentData())
+
+    def selected_columns(self) -> list[str]:
+        return [code for code, cb in self.column_checks.items() if cb.isChecked()]
+
+
+class ExcelImportPreviewDialog(QDialog):
+    def __init__(self, parent: QWidget | None, root: Path, xlsx_path: Path) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("从 Excel 导回 Schinese.dat")
+        self.resize(580, 440)
+        self._root = root
+        self._xlsx_path = xlsx_path
+        self.plan = None
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        self.overwrite_check = QCheckBox("覆盖已有中文译文（不勾选则仅填充空白或英文占位项）")
+        self.overwrite_check.setChecked(True)
+        self.overwrite_check.toggled.connect(self._recompute)
+
+        self.summary_label = QLabel("")
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setObjectName("statusPill")
+
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.ok_button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_button.setText("确认导入写入")
+        self.ok_button.setProperty("variant", "primary")
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        layout.addWidget(QLabel(f"源文件：{xlsx_path}"))
+        layout.addWidget(self.overwrite_check)
+        layout.addWidget(self.summary_label)
+        layout.addWidget(self.details, 1)
+        layout.addWidget(self.buttons)
+        self._recompute()
+
+    def _recompute(self) -> None:
+        try:
+            self.plan = plan_xlsx_import(
+                self._root,
+                self._xlsx_path,
+                overwrite_existing_values=self.overwrite_check.isChecked(),
+            )
+        except (OSError, ValueError) as exc:
+            self.plan = None
+            self.summary_label.setText(f"预检失败：{exc}")
+            self.details.setPlainText(str(exc))
+            self.ok_button.setEnabled(False)
+            return
+
+        new_files = sum(1 for f in self.plan.file_plans if not f.existing_target)
+        update_files = sum(1 for f in self.plan.file_plans if f.existing_target)
+        total_keys = sum(f.updated_key_count for f in self.plan.file_plans)
+        self.summary_label.setText(
+            f"预检结果：将新建 {new_files} 个、更新 {update_files} 个 Schinese.dat（共写入 {total_keys} 条译文，覆盖前自动 .bak 备份）；"
+            f"跳过空白 {self.plan.skipped_blank_rows} 条、无变化 {self.plan.unchanged_rows} 条，异常 {len(self.plan.errors)} 条。"
+        )
+        lines: list[str] = []
+        if self.plan.errors:
+            lines.append("【异常条目（将跳过，不写入）】")
+            lines.extend(f"  - {err}" for err in self.plan.errors[:40])
+            if len(self.plan.errors) > 40:
+                lines.append(f"  ... 共 {len(self.plan.errors)} 条异常")
+            lines.append("")
+        if self.plan.file_plans:
+            lines.append("【待写入文件清单】")
+            for item in self.plan.file_plans[:80]:
+                tag = "更新" if item.existing_target else "新建"
+                lines.append(f"  [{tag}] {item.relative_path}（变更 {item.updated_key_count} 键）")
+            if len(self.plan.file_plans) > 80:
+                lines.append(f"  ... 共 {len(self.plan.file_plans)} 个文件")
+        else:
+            lines.append("没有需要写入的文件。")
+        self.details.setPlainText("\n".join(lines))
+        self.ok_button.setEnabled(bool(self.plan.file_plans))
+
+
+class ClearChineseDialog(QDialog):
+    def __init__(self, parent: QWidget | None, root: Path, current_subfolder: Path | None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("批量清除 Schinese.dat 汉化文件")
+        self.resize(520, 360)
+        self._root = root
+        self._current_sub = current_subfolder
+        self.targets: list[Path] = []
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        hint = QLabel("此操作仅删除目标目录下的 Schinese.dat 文件，绝不会修改或删除 English.dat 及其他资产文件。")
+        hint.setWordWrap(True)
+
+        scope_box = QGroupBox("选择清除范围")
+        scope_layout = QVBoxLayout(scope_box)
+        self.radio_sub = QRadioButton(f"仅清除当前选中的目录：{current_subfolder if current_subfolder else '（根）'}")
+        self.radio_all = QRadioButton(f"清除整个父文件夹：{root}")
+        if current_subfolder is not None and current_subfolder != Path("."):
+            self.radio_sub.setChecked(True)
+        else:
+            self.radio_sub.setEnabled(False)
+            self.radio_all.setChecked(True)
+        self.radio_sub.toggled.connect(self._refresh_targets)
+        self.radio_all.toggled.connect(self._refresh_targets)
+        scope_layout.addWidget(self.radio_sub)
+        scope_layout.addWidget(self.radio_all)
+
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("statusPill")
+        self.count_label.setWordWrap(True)
+
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.ok_button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_button.setProperty("variant", "danger")
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        layout.addWidget(hint)
+        layout.addWidget(scope_box)
+        layout.addWidget(self.count_label)
+        layout.addWidget(self.preview, 1)
+        layout.addWidget(self.buttons)
+        self._refresh_targets()
+
+    def target_dir(self) -> Path:
+        if self.radio_sub.isChecked() and self._current_sub is not None and self._current_sub != Path("."):
+            return self._root / self._current_sub
+        return self._root
+
+    def _refresh_targets(self) -> None:
+        folder = self.target_dir()
+        try:
+            self.targets = find_schinese_files(folder)
+        except (OSError, ValueError) as exc:
+            self.targets = []
+            self.count_label.setText(f"扫描失败：{exc}")
+            self.preview.setPlainText("")
+            self.ok_button.setEnabled(False)
+            return
+
+        self.count_label.setText(f"将在 {folder} 下找到并永久删除 {len(self.targets)} 个 Schinese.dat 文件。")
+        self.ok_button.setText(f"确认清除 {len(self.targets)} 个文件")
+        self.ok_button.setEnabled(bool(self.targets))
+        lines = [str(p.relative_to(self._root)) for p in self.targets[:60]]
+        if len(self.targets) > 60:
+            lines.append(f"... 其余 {len(self.targets) - 60} 个文件")
+        self.preview.setPlainText("\n".join(lines) if lines else "该范围内没有 Schinese.dat 文件。")
+
+
+class WorkshopPage(QWidget):
+    def __init__(self, manual_page, tabs, settings: QSettings | None = None) -> None:
+        super().__init__()
+        self.manual_page = manual_page
+        self.tabs = tabs
+        self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
+        self._root: Path | None = None
+        self._all_entries: list[WorkshopEntry] = []
+        self._visible_entries: list[WorkshopEntry] = []
+        self._checked_sources: set[Path] = set()
+        self._selected_folder: Path | None = None
+        self._comparison_mode = False
+        self._comparison_differences: dict[Path, FileDifference] = {}
+
+        if self.manual_page is not None:
+            self.manual_page.file_saved.connect(self._on_manual_file_saved)
+
+        # Top folder selector card
+        path_card = make_card()
+        path_layout = QHBoxLayout(path_card)
+        path_layout.setContentsMargins(12, 10, 12, 10)
+        path_layout.setSpacing(8)
+        self.workshop_path = QLineEdit()
+        self.workshop_path.setPlaceholderText("选择 Unturned Workshop / Bundles 父文件夹…")
+        last_folder = str(self._settings.value("workshop/root", ""))
+        if last_folder:
+            self.workshop_path.setText(last_folder)
+        path_layout.addWidget(QLabel("父文件夹"))
+        path_layout.addWidget(self.workshop_path, 1)
+        path_layout.addWidget(make_button("浏览…", self._browse_root))
+        path_layout.addWidget(make_button("扫描刷新", self.scan, variant="primary"))
+
+        # Comparison import banner (hidden unless fed from ComparisonPage)
+        self.banner_card = make_card("bannerCard")
+        banner_layout = QHBoxLayout(self.banner_card)
+        banner_layout.setContentsMargins(12, 8, 12, 8)
+        self.banner_label = QLabel("")
+        self.banner_label.setWordWrap(True)
+        banner_layout.addWidget(self.banner_label, 1)
+        banner_layout.addWidget(make_button("恢复完整目录", self.scan, variant="subtle"))
+        self.banner_card.setHidden(True)
+
+        # Responsive FlowLayout toolbar
+        toolbar_card = make_card()
+        toolbar_layout = FlowLayout(toolbar_card, margin=10, h_spacing=8, v_spacing=6)
+        self.open_manual_btn = make_button(
+            "打开人工汉化",
+            self.open_in_manual,
+            variant="primary",
+            tooltip="将已勾选项目（未勾选则用当前选中行）送入“人工汉化”页逐份编辑",
+        )
+        self.export_excel_btn = make_button(
+            "导出 Excel…",
+            self.export_excel,
+            tooltip="将勾选或筛选项目导出为 .xlsx，可自选导出列与条目范围",
+        )
+        self.import_excel_btn = make_button(
+            "导入 Excel…",
+            self.import_excel,
+            tooltip="读取编辑好的 .xlsx 文件，校验后批量写回 Schinese.dat（覆盖前自动备份）",
+        )
+        self.clear_zh_btn = make_button(
+            "批量清除中文文件…",
+            self.clear_chinese_files,
+            variant="danger",
+            tooltip="批量删除当前目录或整个父文件夹下的 Schinese.dat（不触碰 English.dat）",
+        )
+        for btn in (self.open_manual_btn, self.export_excel_btn, self.import_excel_btn, self.clear_zh_btn):
+            toolbar_layout.addWidget(btn)
+
+        # Filter & selection bar
+        filter_bar = QHBoxLayout()
+        filter_bar.setSpacing(8)
+        self.status_filter = QComboBox()
+        for code, label in _STATUS_FILTERS:
+            self.status_filter.addItem(label, code)
+        self.status_filter.currentIndexChanged.connect(self._apply_filters)
+
+        self.search_input = QLineEdit()
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setPlaceholderText("按路径关键词筛选…")
+        self.search_input.textChanged.connect(self._apply_filters)
+
+        filter_bar.addWidget(QLabel("状态："))
+        filter_bar.addWidget(self.status_filter)
+        filter_bar.addWidget(self.search_input, 1)
+        filter_bar.addWidget(make_button("全选当前", self.select_all_visible, variant="subtle"))
+        filter_bar.addWidget(make_button("反选", self.invert_visible_selection, variant="subtle"))
+        filter_bar.addWidget(make_button("清空勾选", self.clear_selection, variant="subtle"))
+
+        self.summary = QLabel("请选择父文件夹后点击“扫描刷新”，或从“版本对照”页送入项目。")
+        self.summary.setObjectName("statusPill")
+        self.summary.setWordWrap(True)
+
+        # Left pane: Folder Tree
+        self.folder_tree = QTreeWidget()
+        self.folder_tree.setHeaderLabels(("目录树（已译/总数）",))
+        self.folder_tree.setAlternatingRowColors(True)
+        self.folder_tree.currentItemChanged.connect(self._on_folder_selected)
+
+        tree_card = make_card()
+        tree_layout = QVBoxLayout(tree_card)
+        tree_layout.setContentsMargins(10, 10, 10, 10)
+        tree_layout.setSpacing(6)
+        tree_title = QLabel("子目录导航")
+        tree_title.setObjectName("sectionTitle")
+        tree_layout.addWidget(tree_title)
+        tree_layout.addWidget(self.folder_tree, 1)
+
+        # Right pane: Checkable files table
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(("选择", "English.dat 相对路径", "翻译状态", "进度"))
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 56)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.itemChanged.connect(self._on_item_check_changed)
+        self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
+        self.table.viewport().installEventFilter(self)
+
+        table_card = make_card()
+        table_layout = QVBoxLayout(table_card)
+        table_layout.setContentsMargins(10, 10, 10, 10)
+        table_layout.setSpacing(6)
+        table_title = QLabel("项目列表（双击可直接进入人工汉化；点击首列勾选）")
+        table_title.setObjectName("sectionTitle")
+        table_layout.addWidget(table_title)
+        table_layout.addWidget(self.table, 1)
+
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.addWidget(tree_card)
+        self.main_splitter.addWidget(table_card)
+        self.main_splitter.setStretchFactor(0, 2)
+        self.main_splitter.setStretchFactor(1, 5)
+        self.main_splitter.setSizes([250, 700])
+        saved = self._settings.value("workshop/splitter")
+        if saved:
+            self.main_splitter.restoreState(saved)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+        layout.addWidget(path_card)
+        layout.addWidget(self.banner_card)
+        layout.addWidget(toolbar_card)
+        layout.addLayout(filter_bar)
+        layout.addWidget(self.summary)
+        layout.addWidget(self.main_splitter, 1)
+
+    def eventFilter(self, watched, event) -> bool:
+        if (
+            watched is self.table.viewport()
+            and event.type() == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            index = self.table.indexAt(event.position().toPoint())
+            if index.isValid() and index.column() == 0 and 0 <= index.row() < len(self._visible_entries):
+                cell = self.table.item(index.row(), 0)
+                if cell is not None:
+                    next_state = (
+                        Qt.CheckState.Unchecked
+                        if cell.checkState() == Qt.CheckState.Checked
+                        else Qt.CheckState.Checked
+                    )
+                    cell.setCheckState(next_state)
+                    return True
+        return super().eventFilter(watched, event)
+
+    def _browse_root(self) -> None:
+        selected = QFileDialog.getExistingDirectory(self, "选择父文件夹", self.workshop_path.text())
+        if selected:
+            self.workshop_path.setText(selected)
+            self.scan()
+
+    def scan(self) -> None:
+        text = self.workshop_path.text().strip()
+        if not text:
+            QMessageBox.information(self, "选择文件夹", "请先选择父文件夹。")
+            return
+        root = Path(text)
+        try:
+            entries = scan_workshop_entries(root)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "扫描失败", str(exc))
+            return
+
+        self._root = root
+        self._settings.setValue("workshop/root", str(root))
+        self._all_entries = entries
+        self._checked_sources = set()
+        self._selected_folder = Path(".")
+        self._comparison_mode = False
+        self._comparison_differences = {}
+        self.banner_card.setHidden(True)
+        self._rebuild_folder_tree()
+        self._apply_filters()
+
+    def load_comparison_items(
+        self,
+        new_root: Path,
+        differences: list[FileDifference],
+        *,
+        summary_note: str = "",
+    ) -> bool:
+        """Load a subset of files forwarded from Version Comparison into the folder-tree workspace."""
+        valid = [diff for diff in differences if diff.new_path is not None and diff.new_path.is_file()]
+        if not valid:
+            QMessageBox.information(self, "没有可导入项目", "所选版本对照结果中没有新版 English.dat。")
+            return False
+
+        self._root = Path(new_root)
+        self.workshop_path.setText(str(self._root))
+        self._all_entries = [inspect_workshop_file(diff.new_path, diff.relative_path) for diff in valid]
+        self._checked_sources = {entry.source for entry in self._all_entries}
+        self._selected_folder = Path(".")
+        self._comparison_mode = True
+        self._comparison_differences = {diff.new_path: diff for diff in valid}
+        self.banner_label.setText(
+            summary_note or f"当前视图：来自“版本对照”导入的 {len(self._all_entries)} 个项目（已默认全选，目录树仅展示相关子目录）。"
+        )
+        self.banner_card.setHidden(False)
+        self.status_filter.setCurrentIndex(0)
+        self.search_input.clear()
+        self._rebuild_folder_tree()
+        self._apply_filters()
+        return True
+
+    def _rebuild_folder_tree(self) -> None:
+        self.folder_tree.blockSignals(True)
+        self.folder_tree.clear()
+        if self._root is None:
+            self.folder_tree.blockSignals(False)
+            return
+
+        # Compute (translated, total) per directory prefix
+        totals: Counter[Path] = Counter()
+        translated: Counter[Path] = Counter()
+        for entry in self._all_entries:
+            folder = entry.relative_path.parent
+            is_done = entry.status is TranslationStatus.TRANSLATED
+            totals[Path(".")] += 1
+            if is_done:
+                translated[Path(".")] += 1
+            current = Path(".")
+            for part in folder.parts:
+                current = current / part
+                totals[current] += 1
+                if is_done:
+                    translated[current] += 1
+
+        root_name = self._root.name or str(self._root)
+        root_item = QTreeWidgetItem([f"{root_name} ({translated[Path('.')]}/{totals[Path('.')]})"])
+        root_item.setData(0, Qt.ItemDataRole.UserRole, Path("."))
+        self.folder_tree.addTopLevelItem(root_item)
+
+        nodes: dict[Path, QTreeWidgetItem] = {Path("."): root_item}
+        for folder_path in sorted((p for p in totals if p != Path(".")), key=lambda p: (len(p.parts), str(p).lower())):
+            parent_item = nodes.get(folder_path.parent, root_item)
+            label = f"{folder_path.name} ({translated[folder_path]}/{totals[folder_path]})"
+            node = QTreeWidgetItem([label])
+            node.setData(0, Qt.ItemDataRole.UserRole, folder_path)
+            node.setToolTip(0, str(folder_path))
+            parent_item.addChild(node)
+            nodes[folder_path] = node
+
+        root_item.setExpanded(True)
+        for idx in range(root_item.childCount()):
+            root_item.child(idx).setExpanded(True)
+
+        target_node = nodes.get(self._selected_folder or Path("."), root_item)
+        self.folder_tree.setCurrentItem(target_node)
+        self.folder_tree.blockSignals(False)
+
+    def _on_folder_selected(self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None) -> None:
+        if current is None:
+            return
+        folder = current.data(0, Qt.ItemDataRole.UserRole)
+        self._selected_folder = folder if isinstance(folder, Path) else Path(".")
+        self._apply_filters()
+
+    def _matches_entry(self, entry: WorkshopEntry) -> bool:
+        folder = self._selected_folder or Path(".")
+        if folder != Path("."):
+            entry_dir = entry.relative_path.parent
+            if entry_dir != folder and folder not in entry_dir.parents:
+                return False
+
+        mode = self.status_filter.currentData()
+        if mode == "untranslated_all" and not entry.is_untranslated:
+            return False
+        elif mode == "untranslated_missing" and entry.status is not TranslationStatus.UNTRANSLATED:
+            return False
+        elif mode == "untranslated_placeholder" and entry.status is not TranslationStatus.UNTRANSLATED_PLACEHOLDER:
+            return False
+        elif mode == "partial" and entry.status is not TranslationStatus.PARTIAL:
+            return False
+        elif mode == "translated" and entry.status is not TranslationStatus.TRANSLATED:
+            return False
+        elif mode == "needs_check" and entry.status is not TranslationStatus.NEEDS_CHECK:
+            return False
+
+        keyword = self.search_input.text().strip().casefold()
+        if keyword and keyword not in str(entry.relative_path).casefold():
+            return False
+        return True
+
+    def _apply_filters(self) -> None:
+        self._visible_entries = [entry for entry in self._all_entries if self._matches_entry(entry)]
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(self._visible_entries))
+        for row, entry in enumerate(self._visible_entries):
+            check_item = QTableWidgetItem("")
+            check_item.setFlags(
+                Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            check_item.setCheckState(
+                Qt.CheckState.Checked if entry.source in self._checked_sources else Qt.CheckState.Unchecked
+            )
+            self.table.setItem(row, 0, check_item)
+
+            path_item = QTableWidgetItem(str(entry.relative_path))
+            path_item.setToolTip(str(entry.source))
+            status_item = QTableWidgetItem(str(entry.status))
+            progress_item = QTableWidgetItem(entry.progress_text)
+            tint = self._status_tint(entry.status)
+            if tint is not None:
+                status_item.setBackground(tint)
+            self.table.setItem(row, 1, path_item)
+            self.table.setItem(row, 2, status_item)
+            self.table.setItem(row, 3, progress_item)
+        self.table.blockSignals(False)
+        self._update_summary()
+
+    @staticmethod
+    def _status_tint(status: TranslationStatus) -> QBrush | None:
+        if status is TranslationStatus.TRANSLATED:
+            return QBrush(QColor("#dcfce7"))
+        if status is TranslationStatus.PARTIAL:
+            return QBrush(QColor("#fef3c7"))
+        if status is TranslationStatus.UNTRANSLATED_PLACEHOLDER:
+            return QBrush(QColor("#ffedd5"))
+        if status is TranslationStatus.NEEDS_CHECK:
+            return QBrush(QColor("#fee2e2"))
+        return None
+
+    def _on_item_check_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() != 0:
+            return
+        row = item.row()
+        if not 0 <= row < len(self._visible_entries):
+            return
+        source = self._visible_entries[row].source
+        if item.checkState() == Qt.CheckState.Checked:
+            self._checked_sources.add(source)
+        else:
+            self._checked_sources.discard(source)
+        self._update_summary()
+
+    def _update_summary(self) -> None:
+        if not self._all_entries:
+            self.summary.setText("当前目录没有找到 English.dat。")
+            return
+        counts = Counter(e.status for e in self._all_entries)
+        untranslated = counts[TranslationStatus.UNTRANSLATED] + counts[TranslationStatus.UNTRANSLATED_PLACEHOLDER]
+        folder_text = "全部目录" if (self._selected_folder in (None, Path("."))) else str(self._selected_folder)
+        self.summary.setText(
+            f"目录 [{folder_text}] 显示 {len(self._visible_entries)} / {len(self._all_entries)} 项  ｜  "
+            f"已勾选 {len(self._checked_sources)} 项  ｜  "
+            f"总计：已译 {counts[TranslationStatus.TRANSLATED]}，部分 {counts[TranslationStatus.PARTIAL]}，"
+            f"未译 {untranslated}，需核对 {counts[TranslationStatus.NEEDS_CHECK]}"
+        )
+
+    def select_all_visible(self) -> None:
+        self.table.blockSignals(True)
+        for row, entry in enumerate(self._visible_entries):
+            self._checked_sources.add(entry.source)
+            self.table.item(row, 0).setCheckState(Qt.CheckState.Checked)
+        self.table.blockSignals(False)
+        self._update_summary()
+
+    def invert_visible_selection(self) -> None:
+        self.table.blockSignals(True)
+        for row, entry in enumerate(self._visible_entries):
+            cell = self.table.item(row, 0)
+            if cell.checkState() == Qt.CheckState.Checked:
+                self._checked_sources.discard(entry.source)
+                cell.setCheckState(Qt.CheckState.Unchecked)
+            else:
+                self._checked_sources.add(entry.source)
+                cell.setCheckState(Qt.CheckState.Checked)
+        self.table.blockSignals(False)
+        self._update_summary()
+
+    def clear_selection(self) -> None:
+        self._checked_sources.clear()
+        self.table.blockSignals(True)
+        for row in range(self.table.rowCount()):
+            self.table.item(row, 0).setCheckState(Qt.CheckState.Unchecked)
+        self.table.blockSignals(False)
+        self._update_summary()
+
+    def _checked_entries(self) -> list[WorkshopEntry]:
+        return [entry for entry in self._all_entries if entry.source in self._checked_sources]
+
+    def _on_row_double_clicked(self, row: int, column: int) -> None:
+        if column == 0 or not 0 <= row < len(self._visible_entries):
+            return
+        entry = self._visible_entries[row]
+        self._send_entries_to_manual([entry], title="批量处理单文件")
+
+    def open_in_manual(self) -> None:
+        if self.manual_page is None:
+            return
+        chosen = self._checked_entries()
+        if not chosen:
+            row = self.table.currentRow()
+            if 0 <= row < len(self._visible_entries):
+                chosen = [self._visible_entries[row]]
+        if not chosen:
+            QMessageBox.information(self, "请先选择项目", "请勾选一个或多个文件，或先选中表格中的一行。")
+            return
+        title = "版本对照批量队列" if self._comparison_mode else "批量处理队列"
+        self._send_entries_to_manual(chosen, title=title)
+
+    def _send_entries_to_manual(self, entries: list[WorkshopEntry], *, title: str) -> None:
+        queue_items = [
+            ManualQueueItem(
+                source=entry.source,
+                relative_path=entry.relative_path,
+                difference=self._comparison_differences.get(entry.source),
+            )
+            for entry in entries
+        ]
+        opened = self.manual_page.open_queue(
+            queue_items,
+            current_index=0,
+            root_label=str(self._root) if self._root else "",
+            queue_title=title,
+        )
+        if opened and self.tabs is not None:
+            self.tabs.setCurrentWidget(self.manual_page)
+
+    def _on_manual_file_saved(self, source: Path) -> None:
+        if not self._all_entries:
+            return
+        updated = False
+        for idx, entry in enumerate(self._all_entries):
+            if entry.source == source:
+                self._all_entries[idx] = inspect_workshop_file(entry.source, entry.relative_path)
+                updated = True
+                break
+        if updated:
+            self._rebuild_folder_tree()
+            self._apply_filters()
+
+    def export_excel(self) -> None:
+        if not self._all_entries:
+            QMessageBox.information(self, "请先扫描", "请先扫描父文件夹或从版本对照导入项目。")
+            return
+        checked = self._checked_entries()
+        if not checked and not self._visible_entries:
+            QMessageBox.information(self, "没有可导出项", "当前筛选列表为空，且没有勾选项目。")
+            return
+
+        dialog = ExcelExportDialog(
+            self,
+            checked_count=len(checked),
+            visible_count=len(self._visible_entries),
+            has_review_context=bool(self._comparison_differences),
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        columns = dialog.selected_columns()
+        if not columns:
+            QMessageBox.warning(self, "未选择列", "请至少勾选一个要导出的列。")
+            return
+
+        target_entries = checked if dialog.selected_scope() == "checked" else self._visible_entries
+        default_name = str((self._root.parent if self._root else Path.cwd()) / "unturned_localization.xlsx")
+        save_path, _ = QFileDialog.getSaveFileName(self, "导出 Excel 文件", default_name, "Excel 工作簿 (*.xlsx)")
+        if not save_path:
+            return
+        try:
+            result = export_entries_to_xlsx(
+                target_entries,
+                Path(save_path),
+                columns=columns,
+                row_filter=dialog.selected_row_filter(),
+                review_differences=self._comparison_differences,
+            )
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+
+        msg = f"已导出 {result.file_count} 个文件、共 {result.row_count} 条记录到：\n{result.output_path}"
+        if result.skipped_files:
+            msg += f"\n\n跳过 {len(result.skipped_files)} 个异常文件：\n" + "\n".join(result.skipped_files[:5])
+        QMessageBox.information(self, "导出完成", msg)
+
+    def import_excel(self) -> None:
+        if self._root is None or not self._root.is_dir():
+            QMessageBox.information(self, "先选择父文件夹", "请先选择并扫描目标父文件夹，再导入 Excel。")
+            return
+        xlsx_path, _ = QFileDialog.getOpenFileName(self, "选择要导回的 Excel 文件", str(self._root.parent), "Excel 工作簿 (*.xlsx)")
+        if not xlsx_path:
+            return
+
+        dialog = ExcelImportPreviewDialog(self, self._root, Path(xlsx_path))
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.plan is None:
+            return
+
+        written, failed = apply_xlsx_import(dialog.plan)
+        self._refresh_current_entries()
+        note = f"导入完成：成功写入 {written} 个 Schinese.dat，失败 {len(failed)} 个。"
+        if failed:
+            note += "\n\n失败项：\n" + "\n".join(f"{p}: {e}" for p, e in failed[:5])
+        QMessageBox.information(self, "Excel 导入结果", note)
+
+    def clear_chinese_files(self) -> None:
+        if self._root is None or not self._root.is_dir():
+            QMessageBox.information(self, "先选择父文件夹", "请先选择并扫描父文件夹。")
+            return
+        dialog = ClearChineseDialog(self, self._root, self._selected_folder)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.targets:
+            return
+
+        deleted, errors = delete_schinese_files(dialog.targets, allowed_root=dialog.target_dir())
+        self._refresh_current_entries()
+        msg = f"已清除 {deleted} 个 Schinese.dat 文件，失败 {len(errors)} 个。"
+        if errors:
+            msg += "\n\n失败项：\n" + "\n".join(f"{p}: {e}" for p, e in errors[:5])
+        QMessageBox.information(self, "批量清除完成", msg)
+
+    def _refresh_current_entries(self) -> None:
+        if not self._all_entries:
+            return
+        self._all_entries = [inspect_workshop_file(e.source, e.relative_path) for e in self._all_entries]
+        self._rebuild_folder_tree()
+        self._apply_filters()
+
+    def persist_before_close(self) -> None:
+        self._settings.setValue("workshop/splitter", self.main_splitter.saveState())
+        self._settings.sync()
