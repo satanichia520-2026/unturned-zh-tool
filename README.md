@@ -10,7 +10,7 @@
 
 ## 运行与打包方式
 
-- **直接运行成品**：使用打包好的 `dist\未转变者汉化_v1.0.0.exe`（免装 Python，双击即可运行；若同目录放置 `Icons` 图片文件夹会自动识别）。
+- **直接运行成品**：使用打包好的 `dist\unturned-zh-tool-v1.0.0.exe`（免装 Python，双击即可运行；若同目录放置 `Icons` 图片文件夹会自动识别）。
 - **源码运行**：双击项目根目录的 `启动未转变者汉化.bat`，或在项目目录运行 `.venv\Scripts\python.exe -m unturned_translator.app`。
 - **重新打包 `.exe`**：在虚拟环境中安装 `pyinstaller` 后运行 `.venv\Scripts\python.exe packaging\build_exe.py`，输出至 `dist/`。
 

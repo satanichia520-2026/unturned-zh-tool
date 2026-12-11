@@ -124,7 +124,7 @@ def main() -> int:
     if not icon_path.is_file():
         subprocess.run([sys.executable, str(packaging_dir / "make_icon.py")], check=True)
 
-    exe_name = f"未转变者汉化_v{__version__}"
+    exe_name = f"unturned-zh-tool-v{__version__}"
     version_file = packaging_dir / "version_info.txt"
     write_version_info(version_file, exe_name)
 

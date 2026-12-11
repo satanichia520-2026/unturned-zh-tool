@@ -19,7 +19,7 @@ VSVersionInfo(
             StringStruct('FileDescription', '未转变者汉化工具 (Unturned Workshop Localization Tool)'),
             StringStruct('FileVersion', '1.0.0'),
             StringStruct('InternalName', 'unturned-zh-tool'),
-            StringStruct('OriginalFilename', '未转变者汉化_v1.0.0.exe'),
+            StringStruct('OriginalFilename', 'unturned-zh-tool-v1.0.0.exe'),
             StringStruct('ProductName', '未转变者汉化'),
             StringStruct('ProductVersion', '1.0.0'),
           ]
