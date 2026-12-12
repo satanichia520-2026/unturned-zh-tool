@@ -20,8 +20,11 @@ from unturned_translator.core.migration import (
     inspect_differences,
 )
 from unturned_translator.core.workshop import (
+    SchineseExportItem,
     TranslationStatus,
+    collect_schinese_export_items,
     delete_schinese_files,
+    export_schinese_pack,
     find_schinese_files,
     scan_workshop_entries,
 )
@@ -244,6 +247,119 @@ class CoreFeatureTests(unittest.TestCase):
             self.assertTrue((outside / "Schinese.dat").is_file())
             self.assertFalse((target / "A" / "Schinese.dat").exists())
             self.assertFalse((target / "Orphan" / "Schinese.dat").exists())
+
+    def test_export_schinese_pack_folder_zip_filters_and_safety(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "MyMod"
+            (src / "Bundles" / "Items" / "Rifle").mkdir(parents=True)
+            (src / "Bundles" / "Items" / "Decal").mkdir(parents=True)
+            (src / "Localization" / "Extra").mkdir(parents=True)
+
+            # Translated item + heavy non-localization assets + backup file (must NOT be exported)
+            (src / "Bundles" / "Items" / "Rifle" / "English.dat").write_text("Name Rifle\n", encoding="utf-8")
+            (src / "Bundles" / "Items" / "Rifle" / "Schinese.dat").write_text("Name 步枪\n", encoding="utf-8")
+            (src / "Bundles" / "Items" / "Rifle" / "Schinese.dat.bak").write_text("Name 旧步枪\n", encoding="utf-8")
+            (src / "Bundles" / "Items" / "Rifle" / "Rifle.unity3d").write_bytes(b"\x00" * 1024)
+
+            # English-only placeholder Schinese.dat
+            (src / "Bundles" / "Items" / "Decal" / "English.dat").write_text("Name Decal\n", encoding="utf-8")
+            (src / "Bundles" / "Items" / "Decal" / "Schinese.dat").write_text("Name Decal\n", encoding="utf-8")
+
+            # Orphan Schinese.dat (no English.dat)
+            (src / "Localization" / "Extra" / "Schinese.dat").write_text("Hint 提示\n", encoding="utf-8")
+
+            entries = scan_workshop_entries(src)
+            status_map = {e.source: e.status for e in entries}
+
+            # Default: skip placeholder, include orphan -> 2 files
+            col = collect_schinese_export_items(
+                src,
+                scope="all",
+                entry_status_by_source=status_map,
+                skip_placeholders=True,
+                include_orphans=True,
+            )
+            self.assertEqual(
+                [i.relative_path.as_posix() for i in col.items],
+                ["Bundles/Items/Rifle/Schinese.dat", "Localization/Extra/Schinese.dat"],
+            )
+            self.assertEqual(col.skipped_placeholders, 1)
+            self.assertEqual(col.skipped_orphans, 0)
+
+            # Subfolder scope excluding orphans -> only Rifle
+            sub_col = collect_schinese_export_items(
+                src,
+                scope="subfolder",
+                subfolder=Path("Bundles"),
+                entry_status_by_source=status_map,
+                skip_placeholders=False,
+                include_orphans=False,
+            )
+            self.assertEqual(len(sub_col.items), 2)  # Rifle + Decal
+
+            # Entries scope (only checked Rifle)
+            rifle_entry = [e for e in entries if e.relative_path.parent.name == "Rifle"]
+            entry_col = collect_schinese_export_items(src, scope="entries", entries=rifle_entry)
+            self.assertEqual([i.relative_path.as_posix() for i in entry_col.items], ["Bundles/Items/Rifle/Schinese.dat"])
+
+            # Export to folder with wrap_with_root_name=True
+            out_dir = root / "release"
+            res = export_schinese_pack(src, col.items, out_dir, mode="folder", wrap_with_root_name=True)
+            self.assertEqual(res.output_path, out_dir / "MyMod")
+            self.assertEqual((res.created_count, res.overwritten_count, res.skipped_existing_count), (2, 0, 0))
+            exported_files = sorted(p.relative_to(out_dir).as_posix() for p in out_dir.rglob("*") if p.is_file())
+            self.assertEqual(
+                exported_files,
+                ["MyMod/Bundles/Items/Rifle/Schinese.dat", "MyMod/Localization/Extra/Schinese.dat"],
+            )
+            self.assertEqual(
+                (out_dir / "MyMod" / "Bundles" / "Items" / "Rifle" / "Schinese.dat").read_text(encoding="utf-8"),
+                "Name 步枪\n",
+            )
+
+            # Re-export with overwrite=False skips existing files
+            res_skip = export_schinese_pack(
+                src, col.items, out_dir, mode="folder", wrap_with_root_name=True, overwrite=False
+            )
+            self.assertEqual((res_skip.created_count, res_skip.overwritten_count, res_skip.skipped_existing_count), (0, 0, 2))
+
+            # Re-export with overwrite=True overwrites cleanly
+            res_ow = export_schinese_pack(
+                src, col.items, out_dir, mode="folder", wrap_with_root_name=True, overwrite=True
+            )
+            self.assertEqual((res_ow.created_count, res_ow.overwritten_count, res_ow.skipped_existing_count), (0, 2, 0))
+
+            # Export to zip without root wrapper
+            out_zip = root / "pack.zip"
+            zip_res = export_schinese_pack(src, col.items, out_zip, mode="zip", wrap_with_root_name=False)
+            self.assertEqual(zip_res.exported_count, 2)
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                self.assertEqual(
+                    sorted(zf.namelist()),
+                    ["Bundles/Items/Rifle/Schinese.dat", "Localization/Extra/Schinese.dat"],
+                )
+                self.assertEqual(
+                    zf.read("Bundles/Items/Rifle/Schinese.dat"),
+                    (src / "Bundles" / "Items" / "Rifle" / "Schinese.dat").read_bytes(),
+                )
+
+            # Safety guards: cannot export into source root or inside source root
+            with self.assertRaisesRegex(ValueError, "源父文件夹"):
+                export_schinese_pack(src, col.items, src, mode="folder", wrap_with_root_name=False)
+            with self.assertRaisesRegex(ValueError, "源父文件夹"):
+                export_schinese_pack(src, col.items, src / "SubExport", mode="folder", wrap_with_root_name=False)
+            with self.assertRaisesRegex(ValueError, "源父文件夹"):
+                export_schinese_pack(src, col.items, root, mode="folder", wrap_with_root_name=True)
+
+            # Safety guard: cannot export non-Schinese.dat file
+            bad_item = SchineseExportItem(
+                source=src / "Bundles" / "Items" / "Rifle" / "English.dat",
+                relative_path=Path("Bundles/Items/Rifle/English.dat"),
+                size_bytes=11,
+            )
+            with self.assertRaisesRegex(ValueError, "仅允许导出 Schinese.dat"):
+                export_schinese_pack(src, [bad_item], out_dir / "bad", mode="folder")
 
 
 if __name__ == "__main__":

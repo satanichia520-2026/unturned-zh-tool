@@ -14,7 +14,7 @@ from unturned_translator.app import MainWindow
 from unturned_translator.comparison_page import ComparisonPage
 from unturned_translator.core.dat import read_dat
 from unturned_translator.manual_page import ManualPage
-from unturned_translator.workshop_page import ClearChineseDialog, WorkshopPage
+from unturned_translator.workshop_page import ClearChineseDialog, SchinesePackExportDialog, WorkshopPage
 
 
 class WorkflowUiTests(unittest.TestCase):
@@ -196,6 +196,55 @@ class WorkflowUiTests(unittest.TestCase):
             self.assertEqual(len(dialog.targets), 2)
             dialog.close()
             win.close()
+
+    def test_schinese_pack_export_dialog_scopes_and_options(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ws = root / "ModPack"
+            (ws / "Items" / "Gun").mkdir(parents=True)
+            (ws / "Items" / "Placeholder").mkdir(parents=True)
+            (ws / "Orphan").mkdir(parents=True)
+            (ws / "Items" / "Gun" / "English.dat").write_text("Name Gun\n", encoding="utf-8")
+            (ws / "Items" / "Gun" / "Schinese.dat").write_text("Name 步枪\n", encoding="utf-8")
+            (ws / "Items" / "Placeholder" / "English.dat").write_text("Name Decal\n", encoding="utf-8")
+            (ws / "Items" / "Placeholder" / "Schinese.dat").write_text("Name Decal\n", encoding="utf-8")
+            (ws / "Orphan" / "Schinese.dat").write_text("Tip 提示\n", encoding="utf-8")
+
+            settings = QSettings(str(root / "exp.ini"), QSettings.Format.IniFormat)
+            batch = WorkshopPage(None, None, settings=settings)
+            batch.workshop_path.setText(str(ws))
+            batch.scan()
+
+            dialog = SchinesePackExportDialog(
+                batch,
+                root=ws,
+                current_subfolder=Path("Items"),
+                checked_entries=[],
+                visible_entries=batch._visible_entries,
+                all_entries=batch._all_entries,
+            )
+            # Default: whole folder, skip placeholder, include orphans -> Gun + Orphan (2 files)
+            self.assertTrue(dialog.radio_all.isChecked())
+            self.assertEqual(len(dialog.collection.items), 2)
+            self.assertEqual(dialog.collection.skipped_placeholders, 1)
+
+            # Uncheck skip placeholders -> 3 files
+            dialog.skip_placeholder_check.setChecked(False)
+            self.assertEqual(len(dialog.collection.items), 3)
+
+            # Switch to subfolder Items with skip placeholders re-enabled -> only Gun (1 file)
+            dialog.skip_placeholder_check.setChecked(True)
+            dialog.radio_sub.setChecked(True)
+            self.assertEqual(len(dialog.collection.items), 1)
+            self.assertEqual(dialog.collection.items[0].relative_path.as_posix(), "Items/Gun/Schinese.dat")
+
+            # Switch to zip mode disables folder overwrite option
+            dialog.mode_zip.setChecked(True)
+            self.assertEqual(dialog.selected_mode(), "zip")
+            self.assertFalse(dialog.overwrite_check.isEnabled())
+
+            dialog.close()
+            batch.close()
 
 
 if __name__ == "__main__":

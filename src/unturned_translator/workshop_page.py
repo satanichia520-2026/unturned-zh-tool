@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, Qt
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import QEvent, QSettings, Qt, QUrl
+from PySide6.QtGui import QBrush, QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -39,9 +40,12 @@ from .core.excel import (
     plan_xlsx_import,
 )
 from .core.workshop import (
+    SchineseExportCollection,
     TranslationStatus,
     WorkshopEntry,
+    collect_schinese_export_items,
     delete_schinese_files,
+    export_schinese_pack,
     find_schinese_files,
     inspect_workshop_file,
     scan_workshop_entries,
@@ -216,6 +220,231 @@ class ExcelImportPreviewDialog(QDialog):
         self.ok_button.setEnabled(bool(self.plan.file_plans))
 
 
+def _format_bytes(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.2f} MB"
+
+
+class SchinesePackExportDialog(QDialog):
+    def __init__(
+        self,
+        parent: QWidget | None,
+        *,
+        root: Path,
+        current_subfolder: Path | None,
+        checked_entries: list[WorkshopEntry],
+        visible_entries: list[WorkshopEntry],
+        all_entries: list[WorkshopEntry],
+        comparison_mode: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("导出纯汉化包（仅 Schinese.dat）")
+        self.resize(580, 520)
+        self._root = Path(root)
+        self._current_sub = current_subfolder
+        self._checked_entries = checked_entries
+        self._visible_entries = visible_entries
+        self._status_by_source = {entry.source: entry.status for entry in all_entries}
+        self.collection: SchineseExportCollection | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        hint = QLabel(
+            "仅提取 Schinese.dat 文件并严格保持原目录结构（不复制 English.dat、贴图或模型等资产），"
+            "便于发布精简的手动覆盖汉化包。"
+        )
+        hint.setWordWrap(True)
+
+        # Scope group
+        scope_box = QGroupBox("导出范围")
+        scope_layout = QVBoxLayout(scope_box)
+        self._scope_group = QButtonGroup(self)
+        root_display = self._root.name or str(self._root)
+        self.radio_all = QRadioButton(f"整个父文件夹（{root_display} 内全部 Schinese.dat）")
+        has_sub = current_subfolder is not None and current_subfolder != Path(".")
+        sub_text = str(current_subfolder) if has_sub else "未选中子目录"
+        self.radio_sub = QRadioButton(f"仅当前选中子目录：{sub_text}")
+        self.radio_checked = QRadioButton(f"仅已勾选项目（已勾选 {len(checked_entries)} 项）")
+        self.radio_visible = QRadioButton(f"仅当前筛选列表（当前显示 {len(visible_entries)} 项）")
+
+        self.radio_sub.setEnabled(has_sub)
+        self.radio_checked.setEnabled(bool(checked_entries))
+        self.radio_visible.setEnabled(bool(visible_entries))
+
+        for radio in (self.radio_all, self.radio_sub, self.radio_checked, self.radio_visible):
+            self._scope_group.addButton(radio)
+            scope_layout.addWidget(radio)
+
+        if checked_entries:
+            self.radio_checked.setChecked(True)
+        elif comparison_mode and visible_entries:
+            self.radio_visible.setChecked(True)
+        else:
+            self.radio_all.setChecked(True)
+
+        # Filter & output options
+        opt_box = QGroupBox("过滤与输出方式")
+        opt_layout = QVBoxLayout(opt_box)
+        self.skip_placeholder_check = QCheckBox("跳过“仅英文占位”的未翻译 Schinese.dat（推荐）")
+        self.skip_placeholder_check.setChecked(True)
+        self.include_orphans_check = QCheckBox("包含无同目录 English.dat 的独立 Schinese.dat")
+        self.include_orphans_check.setChecked(True)
+
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 2, 0, 2)
+        mode_row.addWidget(QLabel("输出形式："))
+        self._mode_group = QButtonGroup(self)
+        self.mode_folder = QRadioButton("导出为文件夹（保留目录结构）")
+        self.mode_zip = QRadioButton("打包为 .zip 压缩包")
+        self.mode_folder.setChecked(True)
+        self._mode_group.addButton(self.mode_folder)
+        self._mode_group.addButton(self.mode_zip)
+        mode_row.addWidget(self.mode_folder)
+        mode_row.addWidget(self.mode_zip)
+        mode_row.addStretch(1)
+
+        self.wrap_root_check = QCheckBox(f"在输出中保留顶层目录名（{root_display}/...）")
+        self.wrap_root_check.setChecked(True)
+        self.overwrite_check = QCheckBox("目标文件夹已有同名 Schinese.dat 时直接覆盖")
+        self.overwrite_check.setChecked(True)
+
+        opt_layout.addWidget(self.skip_placeholder_check)
+        opt_layout.addWidget(self.include_orphans_check)
+        opt_layout.addLayout(mode_row)
+        opt_layout.addWidget(self.wrap_root_check)
+        opt_layout.addWidget(self.overwrite_check)
+
+        # Live preview
+        self.summary_label = QLabel("")
+        self.summary_label.setObjectName("statusPill")
+        self.summary_label.setWordWrap(True)
+
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.ok_button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_button.setText("选择导出位置…")
+        self.ok_button.setProperty("variant", "primary")
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        for signal_source in (
+            self.radio_all.toggled,
+            self.radio_sub.toggled,
+            self.radio_checked.toggled,
+            self.radio_visible.toggled,
+            self.skip_placeholder_check.toggled,
+            self.include_orphans_check.toggled,
+            self.mode_folder.toggled,
+            self.mode_zip.toggled,
+            self.wrap_root_check.toggled,
+        ):
+            signal_source.connect(self._refresh_preview)
+
+        layout.addWidget(hint)
+        layout.addWidget(scope_box)
+        layout.addWidget(opt_box)
+        layout.addWidget(self.summary_label)
+        layout.addWidget(self.preview, 1)
+        layout.addWidget(self.buttons)
+        self._refresh_preview()
+
+    def selected_mode(self) -> str:
+        return "zip" if self.mode_zip.isChecked() else "folder"
+
+    def wrap_with_root_name(self) -> bool:
+        return self.wrap_root_check.isChecked()
+
+    def overwrite_existing(self) -> bool:
+        return self.overwrite_check.isChecked()
+
+    def _refresh_preview(self) -> None:
+        is_entry_scope = self.radio_checked.isChecked() or self.radio_visible.isChecked()
+        self.include_orphans_check.setEnabled(not is_entry_scope)
+        self.overwrite_check.setEnabled(self.mode_folder.isChecked())
+
+        try:
+            if self.radio_checked.isChecked():
+                collection = collect_schinese_export_items(
+                    self._root,
+                    scope="entries",
+                    entries=self._checked_entries,
+                    entry_status_by_source=self._status_by_source,
+                    skip_placeholders=self.skip_placeholder_check.isChecked(),
+                    include_orphans=False,
+                )
+            elif self.radio_visible.isChecked():
+                collection = collect_schinese_export_items(
+                    self._root,
+                    scope="entries",
+                    entries=self._visible_entries,
+                    entry_status_by_source=self._status_by_source,
+                    skip_placeholders=self.skip_placeholder_check.isChecked(),
+                    include_orphans=False,
+                )
+            elif self.radio_sub.isChecked():
+                collection = collect_schinese_export_items(
+                    self._root,
+                    scope="subfolder",
+                    subfolder=self._current_sub,
+                    entry_status_by_source=self._status_by_source,
+                    skip_placeholders=self.skip_placeholder_check.isChecked(),
+                    include_orphans=self.include_orphans_check.isChecked(),
+                )
+            else:
+                collection = collect_schinese_export_items(
+                    self._root,
+                    scope="all",
+                    entry_status_by_source=self._status_by_source,
+                    skip_placeholders=self.skip_placeholder_check.isChecked(),
+                    include_orphans=self.include_orphans_check.isChecked(),
+                )
+        except (OSError, ValueError) as exc:
+            self.collection = None
+            self.summary_label.setText(f"扫描失败：{exc}")
+            self.preview.setPlainText("")
+            self.ok_button.setEnabled(False)
+            return
+
+        self.collection = collection
+        count = len(collection.items)
+        extras: list[str] = []
+        if collection.skipped_placeholders:
+            extras.append(f"已跳过 {collection.skipped_placeholders} 个仅英文占位")
+        if collection.skipped_orphans:
+            extras.append(f"已排除 {collection.skipped_orphans} 个独立中文文件")
+        extra_note = f"（{'，'.join(extras)}）" if extras else ""
+
+        root_name = self._root.name or "Schinese_Pack"
+        prefix = f"{root_name}/" if self.wrap_with_root_name() else ""
+        dest_tag = "<压缩包内>/" if self.selected_mode() == "zip" else "<目标目录>/"
+        sample_rel = collection.items[0].relative_path.as_posix() if collection.items else ".../Schinese.dat"
+        self.summary_label.setText(
+            f"预计导出 {count} 个 Schinese.dat，总体积约 {_format_bytes(collection.total_bytes)}{extra_note}\n"
+            f"结构示例：{dest_tag}{prefix}{sample_rel}"
+        )
+
+        lines: list[str] = []
+        for item in collection.items[:80]:
+            tags: list[str] = []
+            if item.is_orphan:
+                tags.append("独立")
+            if item.is_placeholder:
+                tags.append("仅英文占位")
+            suffix = f"  [{' / '.join(tags)}]" if tags else ""
+            lines.append(f"{prefix}{item.relative_path.as_posix()}{suffix}")
+        if count > 80:
+            lines.append(f"... 其余 {count - 80} 个文件")
+        self.preview.setPlainText("\n".join(lines) if lines else "当前范围内没有符合条件的 Schinese.dat 文件。")
+        self.ok_button.setEnabled(count > 0)
+
+
 class ClearChineseDialog(QDialog):
     def __init__(self, parent: QWidget | None, root: Path, current_subfolder: Path | None) -> None:
         super().__init__(parent)
@@ -352,13 +581,24 @@ class WorkshopPage(QWidget):
             self.import_excel,
             tooltip="读取编辑好的 .xlsx 文件，校验后批量写回 Schinese.dat（覆盖前自动备份）",
         )
+        self.export_pack_btn = make_button(
+            "导出纯汉化包…",
+            self.export_schinese_only,
+            tooltip="仅导出 Schinese.dat 并保持原目录结构（支持文件夹或 .zip），用于发布精简覆盖汉化包",
+        )
         self.clear_zh_btn = make_button(
             "批量清除中文文件…",
             self.clear_chinese_files,
             variant="danger",
             tooltip="批量删除当前目录或整个父文件夹下的 Schinese.dat（不触碰 English.dat）",
         )
-        for btn in (self.open_manual_btn, self.export_excel_btn, self.import_excel_btn, self.clear_zh_btn):
+        for btn in (
+            self.open_manual_btn,
+            self.export_excel_btn,
+            self.import_excel_btn,
+            self.export_pack_btn,
+            self.clear_zh_btn,
+        ):
             toolbar_layout.addWidget(btn)
 
         # Filter & selection bar
@@ -815,6 +1055,85 @@ class WorkshopPage(QWidget):
         if failed:
             note += "\n\n失败项：\n" + "\n".join(f"{p}: {e}" for p, e in failed[:5])
         QMessageBox.information(self, "Excel 导入结果", note)
+
+    def export_schinese_only(self) -> None:
+        if self._root is None or not self._root.is_dir():
+            QMessageBox.information(self, "先选择父文件夹", "请先选择并扫描父文件夹，再导出纯汉化包。")
+            return
+
+        dialog = SchinesePackExportDialog(
+            self,
+            root=self._root,
+            current_subfolder=self._selected_folder,
+            checked_entries=self._checked_entries(),
+            visible_entries=self._visible_entries,
+            all_entries=self._all_entries,
+            comparison_mode=self._comparison_mode,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.collection is None or not dialog.collection.items:
+            return
+
+        mode = dialog.selected_mode()
+        root_name = self._root.name or "Schinese_Pack"
+        if mode == "zip":
+            default_zip = str(self._root.parent / f"{root_name}_Schinese.zip")
+            chosen, _ = QFileDialog.getSaveFileName(self, "保存纯汉化包 (.zip)", default_zip, "ZIP 压缩包 (*.zip)")
+            if not chosen:
+                return
+            destination = Path(chosen)
+            overwrite = True
+        else:
+            chosen = QFileDialog.getExistingDirectory(self, "选择导出目标文件夹", str(self._root.parent))
+            if not chosen:
+                return
+            destination = Path(chosen)
+            overwrite = dialog.overwrite_existing()
+
+        try:
+            result = export_schinese_pack(
+                self._root,
+                dialog.collection.items,
+                destination,
+                mode=mode,
+                wrap_with_root_name=dialog.wrap_with_root_name(),
+                overwrite=overwrite,
+            )
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+
+        if mode == "zip":
+            summary = (
+                f"已打包导出 {result.exported_count} 个 Schinese.dat（原文件总计 {_format_bytes(result.total_bytes)}），"
+                f"压缩包大小 {_format_bytes(result.output_path.stat().st_size)}：\n{result.output_path}"
+            )
+            open_target = result.output_path.parent
+        else:
+            parts = [f"新增 {result.created_count} 个"]
+            if result.overwritten_count:
+                parts.append(f"覆盖 {result.overwritten_count} 个")
+            if result.skipped_existing_count:
+                parts.append(f"跳过已存在 {result.skipped_existing_count} 个")
+            summary = (
+                f"已导出 {result.exported_count} 个 Schinese.dat（{'，'.join(parts)}，"
+                f"总计 {_format_bytes(result.total_bytes)}）到：\n{result.output_path}"
+            )
+            open_target = result.output_path
+
+        if result.errors:
+            summary += f"\n\n失败 {len(result.errors)} 项：\n" + "\n".join(
+                f"{rel}: {err}" for rel, err in result.errors[:5]
+            )
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("导出纯汉化包完成")
+        box.setText(summary)
+        open_btn = box.addButton("打开导出目录", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(open_target)))
 
     def clear_chinese_files(self) -> None:
         if self._root is None or not self._root.is_dir():

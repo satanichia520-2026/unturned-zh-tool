@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+import os
 from pathlib import Path
+import shutil
+import tempfile
+import zipfile
 
 from .dat import read_dat
 
@@ -174,3 +178,279 @@ def delete_schinese_files(paths: list[Path], *, allowed_root: Path) -> tuple[int
         except (OSError, ValueError) as exc:
             errors.append((path, str(exc)))
     return deleted, errors
+
+
+@dataclass(frozen=True, slots=True)
+class SchineseExportItem:
+    source: Path
+    relative_path: Path
+    size_bytes: int
+    is_orphan: bool = False
+    is_placeholder: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SchineseExportCollection:
+    items: tuple[SchineseExportItem, ...]
+    skipped_placeholders: int = 0
+    skipped_orphans: int = 0
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(item.size_bytes for item in self.items)
+
+
+@dataclass(frozen=True, slots=True)
+class SchineseExportResult:
+    output_path: Path
+    mode: str
+    created_count: int
+    overwritten_count: int
+    skipped_existing_count: int
+    total_bytes: int
+    errors: tuple[tuple[Path, str], ...] = ()
+
+    @property
+    def exported_count(self) -> int:
+        return self.created_count + self.overwritten_count
+
+
+def _find_sibling_case_insensitive(folder: Path, filename_lower: str) -> Path | None:
+    preferred = folder / ("English.dat" if filename_lower == "english.dat" else "Schinese.dat")
+    if preferred.is_file():
+        return preferred
+    try:
+        for child in folder.iterdir():
+            if child.is_file() and child.name.lower() == filename_lower:
+                return child
+    except OSError:
+        return None
+    return None
+
+
+def collect_schinese_export_items(
+    source_root: Path,
+    *,
+    scope: str = "all",
+    subfolder: Path | None = None,
+    entries: list[WorkshopEntry] | None = None,
+    entry_status_by_source: dict[Path, TranslationStatus] | None = None,
+    skip_placeholders: bool = True,
+    include_orphans: bool = True,
+) -> SchineseExportCollection:
+    """Collect Schinese.dat files to export while preserving paths relative to source_root."""
+    root = Path(source_root)
+    if not root.is_dir():
+        raise ValueError(f"源父文件夹不存在：{root}")
+    root_resolved = root.resolve()
+
+    status_map: dict[Path, TranslationStatus] = {}
+    if entry_status_by_source:
+        for eng_path, status in entry_status_by_source.items():
+            status_map[Path(eng_path).resolve()] = status
+
+    candidates: list[tuple[Path, Path | None, TranslationStatus | None]] = []
+    seen: set[Path] = set()
+
+    if scope == "entries":
+        for entry in entries or []:
+            zh_path = _find_sibling_case_insensitive(entry.source.parent, "schinese.dat")
+            if zh_path is None:
+                continue
+            zh_resolved = zh_path.resolve()
+            try:
+                zh_resolved.relative_to(root_resolved)
+            except ValueError:
+                continue
+            if zh_resolved in seen:
+                continue
+            seen.add(zh_resolved)
+            candidates.append((zh_resolved, entry.source.resolve(), entry.status))
+    elif scope in {"all", "subfolder"}:
+        scan_dir = root_resolved
+        if scope == "subfolder" and subfolder is not None and subfolder != Path("."):
+            if subfolder.is_absolute() or ".." in subfolder.parts:
+                raise ValueError(f"非法子目录路径：{subfolder}")
+            scan_dir = (root_resolved / subfolder).resolve()
+            try:
+                scan_dir.relative_to(root_resolved)
+            except ValueError as exc:
+                raise ValueError(f"子目录超出父文件夹范围：{subfolder}") from exc
+        for zh_path in find_schinese_files(scan_dir):
+            zh_resolved = zh_path.resolve()
+            if zh_resolved in seen:
+                continue
+            seen.add(zh_resolved)
+            english_path = _find_sibling_case_insensitive(zh_resolved.parent, "english.dat")
+            eng_resolved = english_path.resolve() if english_path is not None else None
+            candidates.append((zh_resolved, eng_resolved, status_map.get(eng_resolved) if eng_resolved else None))
+    else:
+        raise ValueError(f"不支持的导出范围：{scope}")
+
+    items: list[SchineseExportItem] = []
+    skipped_placeholders = 0
+    skipped_orphans = 0
+
+    for zh_resolved, eng_resolved, known_status in candidates:
+        is_orphan = eng_resolved is None
+        if is_orphan and not include_orphans:
+            skipped_orphans += 1
+            continue
+
+        is_placeholder = False
+        if not is_orphan:
+            status = known_status
+            if status is None:
+                eng_rel = eng_resolved.relative_to(root_resolved)
+                status = inspect_workshop_file(eng_resolved, eng_rel).status
+            is_placeholder = status is TranslationStatus.UNTRANSLATED_PLACEHOLDER
+            if skip_placeholders and is_placeholder:
+                skipped_placeholders += 1
+                continue
+
+        rel_path = zh_resolved.relative_to(root_resolved)
+        try:
+            size_bytes = zh_resolved.stat().st_size
+        except OSError:
+            size_bytes = 0
+        items.append(
+            SchineseExportItem(
+                source=zh_resolved,
+                relative_path=rel_path,
+                size_bytes=size_bytes,
+                is_orphan=is_orphan,
+                is_placeholder=is_placeholder,
+            )
+        )
+
+    items.sort(key=lambda item: str(item.relative_path).lower())
+    return SchineseExportCollection(
+        items=tuple(items),
+        skipped_placeholders=skipped_placeholders,
+        skipped_orphans=skipped_orphans,
+    )
+
+
+def export_schinese_pack(
+    source_root: Path,
+    items: list[SchineseExportItem] | tuple[SchineseExportItem, ...],
+    destination: Path,
+    *,
+    mode: str = "folder",
+    wrap_with_root_name: bool = True,
+    overwrite: bool = True,
+) -> SchineseExportResult:
+    """Export only Schinese.dat files preserving their relative directory structure (folder or .zip)."""
+    if mode not in {"folder", "zip"}:
+        raise ValueError(f"不支持的导出模式：{mode}")
+    if not items:
+        raise ValueError("没有可导出的 Schinese.dat 文件。")
+
+    src_root = Path(source_root).resolve()
+    if not src_root.is_dir():
+        raise ValueError(f"源父文件夹不存在：{source_root}")
+
+    validated: list[tuple[Path, Path]] = []
+    for item in items:
+        src_file = Path(item.source).resolve()
+        if src_file.name.lower() != "schinese.dat":
+            raise ValueError(f"安全拦截：仅允许导出 Schinese.dat 文件（收到 {item.source.name}）。")
+        try:
+            src_file.relative_to(src_root)
+        except ValueError as exc:
+            raise ValueError(f"安全拦截：源文件超出父文件夹范围：{item.source}") from exc
+        if item.relative_path.is_absolute() or ".." in item.relative_path.parts:
+            raise ValueError(f"安全拦截：非法的相对路径：{item.relative_path}")
+        if not src_file.is_file():
+            continue
+        validated.append((src_file, item.relative_path))
+
+    if not validated:
+        raise ValueError("没有可导出的有效 Schinese.dat 文件。")
+
+    root_folder_name = src_root.name or "Schinese_Pack"
+
+    if mode == "folder":
+        dest_base = Path(destination)
+        target_root = (dest_base / root_folder_name) if wrap_with_root_name else dest_base
+        target_resolved = target_root.resolve()
+        if target_resolved == src_root or src_root in target_resolved.parents:
+            raise ValueError("导出目标目录不能是源父文件夹本身或其子目录，请另选外部目录。")
+        if target_root.exists() and not target_root.is_dir():
+            raise ValueError(f"目标路径不是文件夹：{target_root}")
+
+        target_root.mkdir(parents=True, exist_ok=True)
+        created = 0
+        overwritten = 0
+        skipped_existing = 0
+        total_bytes = 0
+        errors: list[tuple[Path, str]] = []
+
+        for src_file, rel_path in validated:
+            dest_file = target_root / rel_path
+            try:
+                dest_resolved = dest_file.resolve()
+                dest_resolved.relative_to(target_resolved)
+                if dest_resolved == src_file:
+                    raise ValueError("安全拦截：目标文件与源文件相同。")
+                existed = dest_file.exists()
+                if existed and not overwrite:
+                    skipped_existing += 1
+                    continue
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dest_file)
+                if existed:
+                    overwritten += 1
+                else:
+                    created += 1
+                total_bytes += src_file.stat().st_size
+            except (OSError, ValueError) as exc:
+                errors.append((rel_path, str(exc)))
+
+        return SchineseExportResult(
+            output_path=target_root,
+            mode="folder",
+            created_count=created,
+            overwritten_count=overwritten,
+            skipped_existing_count=skipped_existing,
+            total_bytes=total_bytes,
+            errors=tuple(errors),
+        )
+
+    # mode == "zip"
+    zip_path = Path(destination)
+    if zip_path.suffix.lower() != ".zip":
+        zip_path = zip_path.with_suffix(".zip")
+    if zip_path.exists() and not overwrite:
+        raise FileExistsError(f"目标压缩包已存在：{zip_path}")
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+
+    created = 0
+    total_bytes = 0
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=zip_path.parent,
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            temporary = tmp_file.name
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for src_file, rel_path in validated:
+                arc_rel = (Path(root_folder_name) / rel_path) if wrap_with_root_name else rel_path
+                zf.write(src_file, arcname=arc_rel.as_posix())
+                created += 1
+                total_bytes += src_file.stat().st_size
+        os.replace(temporary, zip_path)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+
+    return SchineseExportResult(
+        output_path=zip_path,
+        mode="zip",
+        created_count=created,
+        overwritten_count=0,
+        skipped_existing_count=0,
+        total_bytes=total_bytes,
+    )
