@@ -1,3 +1,4 @@
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -13,6 +14,15 @@ from unturned_translator.core.excel import (
     write_xlsx,
 )
 from unturned_translator.core.export import preview_save, save_schinese
+from unturned_translator.core.map_locations import (
+    LocationCategory,
+    MapNodeFileInfo,
+    export_map_locations_to_xlsx,
+    find_map_node_files,
+    load_map_locations,
+    read_map_locations_from_xlsx,
+    save_map_locations,
+)
 from unturned_translator.core.migration import (
     RecommendedAction,
     copy_old_translation,
@@ -360,6 +370,159 @@ class CoreFeatureTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "仅允许导出 Schinese.dat"):
                 export_schinese_pack(src, [bad_item], out_dir / "bad", mode="folder")
+
+    def test_map_locations_parse_classify_save_excel_and_pack_opt_in(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            map_dir = root / "TestMap"
+            (map_dir / "Environment").mkdir(parents=True)
+            (map_dir / "Bundles" / "ItemA").mkdir(parents=True)
+
+            # Level.dat: version=2, 8-byte SteamID, size=3 (Large 4096 -> +-2048), type=0
+            (map_dir / "Level.dat").write_bytes(bytes([2, 1, 2, 3, 4, 5, 6, 7, 8, 3, 0]))
+
+            # Level.hierarchy with 1 non-location block + 3 LocationDevkitNodes (main, hidden, out-of-bounds)
+            hierarchy_content = (
+                '"Available_Instance_ID" "10"\r\n'
+                '"Items"\r\n'
+                '[\r\n'
+                '\t{\r\n'
+                '\t\t"Type" "SDG.Framework.Devkit.EffectVolume, Assembly-CSharp"\r\n'
+                '\t\t"Instance_ID" "1"\r\n'
+                '\t\t"Item"\r\n'
+                '\t\t{\r\n'
+                '\t\t\t"Shape" "Box"\r\n'
+                '\t\t}\r\n'
+                '\t}\r\n'
+                '\t{\r\n'
+                '\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp, Version=0.0.0.0"\r\n'
+                '\t\t"Instance_ID" "2"\r\n'
+                '\t\t"Item"\r\n'
+                '\t\t{\r\n'
+                '\t\t\t"Position"\r\n'
+                '\t\t\t{\r\n'
+                '\t\t\t\t"X" "120.5"\r\n'
+                '\t\t\t\t"Y" "30.0"\r\n'
+                '\t\t\t\t"Z" "-500.0"\r\n'
+                '\t\t\t}\r\n'
+                '\t\t\t"LocationName" "Al Wafra"\r\n'
+                '\t\t\t"IsVisibleOnMap" "true"\r\n'
+                '\t\t}\r\n'
+                '\t}\r\n'
+                '\t{\r\n'
+                '\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\r\n'
+                '\t\t"Instance_ID" "3"\r\n'
+                '\t\t"Item"\r\n'
+                '\t\t{\r\n'
+                '\t\t\t"Position"\r\n'
+                '\t\t\t{\r\n'
+                '\t\t\t\t"X" "10.0"\r\n'
+                '\t\t\t\t"Y" "20.0"\r\n'
+                '\t\t\t\t"Z" "15.0"\r\n'
+                '\t\t\t}\r\n'
+                '\t\t\t"LocationName" "Secret Spot"\r\n'
+                '\t\t\t"IsVisibleOnMap" "false"\r\n'
+                '\t\t}\r\n'
+                '\t}\r\n'
+                '\t{\r\n'
+                '\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\r\n'
+                '\t\t"Instance_ID" "4"\r\n'
+                '\t\t"Item"\r\n'
+                '\t\t{\r\n'
+                '\t\t\t"Position"\r\n'
+                '\t\t\t{\r\n'
+                '\t\t\t\t"X" "-3800.0"\r\n'
+                '\t\t\t\t"Y" "50.0"\r\n'
+                '\t\t\t\t"Z" "-3200.0"\r\n'
+                '\t\t\t}\r\n'
+                '\t\t\t"LocationName" "Final_Area"\r\n'
+                '\t\t\t"IsVisibleOnMap" "true"\r\n'
+                '\t\t}\r\n'
+                '\t}\r\n'
+                ']\r\n'
+            )
+            (map_dir / "Level.hierarchy").write_bytes(hierarchy_content.encode("utf-8"))
+
+            # Environment/Nodes.dat (ver 9, 3 nodes: 1 matching location, 1 legacy-only location, 1 airdrop)
+            nodes_buf = bytearray([9, 3])
+            nodes_buf.extend(struct.pack("<fff", 120.5, 30.0, -500.0))
+            nodes_buf.append(0)
+            nodes_buf.append(len(b"Al Wafra"))
+            nodes_buf.extend(b"Al Wafra")
+            nodes_buf.extend(struct.pack("<fff", -3900.0, 40.0, 1000.0))
+            nodes_buf.append(0)
+            nodes_buf.append(len(b"Legacy_Only"))
+            nodes_buf.extend(b"Legacy_Only")
+            nodes_buf.extend(struct.pack("<fff", 50.0, 10.0, 50.0))
+            nodes_buf.append(5)  # AIRDROP
+            nodes_buf.extend(struct.pack("<H", 1234))
+            (map_dir / "Environment" / "Nodes.dat").write_bytes(bytes(nodes_buf))
+
+            # Plus one Schinese.dat to test combined pack export
+            (map_dir / "Bundles" / "ItemA" / "English.dat").write_text("Name Hat\n", encoding="utf-8")
+            (map_dir / "Bundles" / "ItemA" / "Schinese.dat").write_text("Name 帽子\n", encoding="utf-8")
+
+            doc = load_map_locations(map_dir)
+            self.assertEqual(doc.map_size.name, "Large")
+            self.assertEqual(doc.main_count, 1)
+            self.assertEqual(doc.other_count, 3)
+            self.assertTrue(doc.nodes_dat_parsed)
+            by_name = {n.name: n for n in doc.nodes}
+            self.assertEqual(by_name["Al Wafra"].category, LocationCategory.MAIN_MAP)
+            self.assertEqual(by_name["Secret Spot"].category, LocationCategory.OTHER)
+            self.assertEqual(by_name["Final_Area"].category, LocationCategory.OTHER)
+            self.assertEqual(by_name["Legacy_Only"].category, LocationCategory.OTHER)
+
+            # Excel export + roundtrip read
+            xlsx = root / "locs.xlsx"
+            exported_n, _ = export_map_locations_to_xlsx(
+                doc, xlsx, current_edits={by_name["Al Wafra"].node_id: "瓦夫拉"}, only_main_map=True
+            )
+            self.assertEqual(exported_n, 1)
+            imported = read_map_locations_from_xlsx(xlsx)
+            self.assertEqual(imported[by_name["Al Wafra"].node_id], "瓦夫拉")
+
+            # Save changes to Level.hierarchy + sync Nodes.dat
+            save_res = save_map_locations(doc, {by_name["Al Wafra"].node_id: "瓦夫拉"}, sync_nodes_dat=True)
+            self.assertEqual(save_res.updated_count, 1)
+            self.assertTrue(save_res.hierarchy_written)
+            self.assertTrue(save_res.nodes_dat_written)
+            self.assertTrue((map_dir / "Level.hierarchy.bak").is_file())
+            self.assertTrue((map_dir / "Environment" / "Nodes.dat.bak").is_file())
+
+            # Unrelated block and CRLF preserved in Level.hierarchy
+            raw_h = (map_dir / "Level.hierarchy").read_bytes()
+            self.assertIn(b'EffectVolume', raw_h)
+            self.assertIn(b'\r\n', raw_h)
+            reloaded = load_map_locations(map_dir)
+            self.assertEqual(reloaded.nodes[0].name, "瓦夫拉")
+
+            # find_map_node_files + export_schinese_pack with extra_map_files
+            map_files = find_map_node_files(map_dir)
+            self.assertEqual(sorted(f.relative_path.as_posix() for f in map_files), ["Environment/Nodes.dat", "Level.hierarchy"])
+
+            col = collect_schinese_export_items(map_dir, scope="all")
+            out_dir = root / "out_pack"
+            exp_res = export_schinese_pack(
+                map_dir, col.items, out_dir, extra_map_files=map_files, mode="folder", wrap_with_root_name=True
+            )
+            self.assertEqual(exp_res.exported_count, 3)
+            self.assertEqual(exp_res.map_node_count, 2)
+            self.assertTrue((out_dir / "TestMap" / "Level.hierarchy").is_file())
+            self.assertTrue((out_dir / "TestMap" / "Environment" / "Nodes.dat").is_file())
+            self.assertTrue((out_dir / "TestMap" / "Bundles" / "ItemA" / "Schinese.dat").is_file())
+            self.assertFalse((out_dir / "TestMap" / "Bundles" / "ItemA" / "English.dat").exists())
+
+            # Reject arbitrary file passed via extra_map_files
+            bad_mf = MapNodeFileInfo(
+                source=map_dir / "Level.dat",
+                relative_path=Path("Level.dat"),
+                size_bytes=11,
+                kind="other",
+                location_count=1,
+            )
+            with self.assertRaisesRegex(ValueError, "附带地图节点仅允许"):
+                export_schinese_pack(map_dir, col.items, out_dir / "bad", extra_map_files=[bad_mf])
 
 
 if __name__ == "__main__":

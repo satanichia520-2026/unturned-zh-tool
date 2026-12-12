@@ -8,9 +8,13 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+from typing import TYPE_CHECKING
 import zipfile
 
 from .dat import read_dat
+
+if TYPE_CHECKING:
+    from .map_locations import MapNodeFileInfo
 
 
 class TranslationStatus(StrEnum):
@@ -208,6 +212,7 @@ class SchineseExportResult:
     overwritten_count: int
     skipped_existing_count: int
     total_bytes: int
+    map_node_count: int = 0
     errors: tuple[tuple[Path, str], ...] = ()
 
     @property
@@ -331,26 +336,38 @@ def collect_schinese_export_items(
     )
 
 
+def _is_allowed_map_node_file(path: Path) -> bool:
+    name_lower = path.name.lower()
+    if name_lower == "level.hierarchy":
+        return True
+    if name_lower == "nodes.dat" and path.parent.name.lower() == "environment":
+        return True
+    return False
+
+
 def export_schinese_pack(
     source_root: Path,
     items: list[SchineseExportItem] | tuple[SchineseExportItem, ...],
     destination: Path,
     *,
+    extra_map_files: list[MapNodeFileInfo] | tuple[MapNodeFileInfo, ...] = (),
     mode: str = "folder",
     wrap_with_root_name: bool = True,
     overwrite: bool = True,
 ) -> SchineseExportResult:
-    """Export only Schinese.dat files preserving their relative directory structure (folder or .zip)."""
+    """Export Schinese.dat files (and optional opted-in map node files) preserving directory structure."""
     if mode not in {"folder", "zip"}:
         raise ValueError(f"不支持的导出模式：{mode}")
-    if not items:
-        raise ValueError("没有可导出的 Schinese.dat 文件。")
+    if not items and not extra_map_files:
+        raise ValueError("没有可导出的 Schinese.dat 或地图节点文件。")
 
     src_root = Path(source_root).resolve()
     if not src_root.is_dir():
         raise ValueError(f"源父文件夹不存在：{source_root}")
 
-    validated: list[tuple[Path, Path]] = []
+    validated: list[tuple[Path, Path, bool]] = []
+    seen_sources: set[Path] = set()
+
     for item in items:
         src_file = Path(item.source).resolve()
         if src_file.name.lower() != "schinese.dat":
@@ -361,12 +378,30 @@ def export_schinese_pack(
             raise ValueError(f"安全拦截：源文件超出父文件夹范围：{item.source}") from exc
         if item.relative_path.is_absolute() or ".." in item.relative_path.parts:
             raise ValueError(f"安全拦截：非法的相对路径：{item.relative_path}")
-        if not src_file.is_file():
+        if not src_file.is_file() or src_file in seen_sources:
             continue
-        validated.append((src_file, item.relative_path))
+        seen_sources.add(src_file)
+        validated.append((src_file, item.relative_path, False))
+
+    for mf in extra_map_files:
+        src_file = Path(mf.source).resolve()
+        if not _is_allowed_map_node_file(src_file):
+            raise ValueError(
+                f"安全拦截：附带地图节点仅允许 Level.hierarchy 或 Environment/Nodes.dat（收到 {mf.source.name}）。"
+            )
+        try:
+            src_file.relative_to(src_root)
+        except ValueError as exc:
+            raise ValueError(f"安全拦截：地图节点文件超出父文件夹范围：{mf.source}") from exc
+        if mf.relative_path.is_absolute() or ".." in mf.relative_path.parts:
+            raise ValueError(f"安全拦截：非法的地图节点相对路径：{mf.relative_path}")
+        if not src_file.is_file() or src_file in seen_sources:
+            continue
+        seen_sources.add(src_file)
+        validated.append((src_file, mf.relative_path, True))
 
     if not validated:
-        raise ValueError("没有可导出的有效 Schinese.dat 文件。")
+        raise ValueError("没有可导出的有效文件。")
 
     root_folder_name = src_root.name or "Schinese_Pack"
 
@@ -383,10 +418,11 @@ def export_schinese_pack(
         created = 0
         overwritten = 0
         skipped_existing = 0
+        map_node_written = 0
         total_bytes = 0
         errors: list[tuple[Path, str]] = []
 
-        for src_file, rel_path in validated:
+        for src_file, rel_path, is_map_node in validated:
             dest_file = target_root / rel_path
             try:
                 dest_resolved = dest_file.resolve()
@@ -403,6 +439,8 @@ def export_schinese_pack(
                     overwritten += 1
                 else:
                     created += 1
+                if is_map_node:
+                    map_node_written += 1
                 total_bytes += src_file.stat().st_size
             except (OSError, ValueError) as exc:
                 errors.append((rel_path, str(exc)))
@@ -414,6 +452,7 @@ def export_schinese_pack(
             overwritten_count=overwritten,
             skipped_existing_count=skipped_existing,
             total_bytes=total_bytes,
+            map_node_count=map_node_written,
             errors=tuple(errors),
         )
 
@@ -426,6 +465,7 @@ def export_schinese_pack(
     zip_path.parent.mkdir(parents=True, exist_ok=True)
 
     created = 0
+    map_node_written = 0
     total_bytes = 0
     temporary: str | None = None
     try:
@@ -436,10 +476,12 @@ def export_schinese_pack(
         ) as tmp_file:
             temporary = tmp_file.name
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for src_file, rel_path in validated:
+            for src_file, rel_path, is_map_node in validated:
                 arc_rel = (Path(root_folder_name) / rel_path) if wrap_with_root_name else rel_path
                 zf.write(src_file, arcname=arc_rel.as_posix())
                 created += 1
+                if is_map_node:
+                    map_node_written += 1
                 total_bytes += src_file.stat().st_size
         os.replace(temporary, zip_path)
     finally:
@@ -453,4 +495,5 @@ def export_schinese_pack(
         overwritten_count=0,
         skipped_existing_count=0,
         total_bytes=total_bytes,
+        map_node_count=map_node_written,
     )

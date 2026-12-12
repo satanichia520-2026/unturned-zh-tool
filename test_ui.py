@@ -13,7 +13,9 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QTabWidget
 from unturned_translator.app import MainWindow
 from unturned_translator.comparison_page import ComparisonPage
 from unturned_translator.core.dat import read_dat
+from unturned_translator.core.map_locations import load_map_locations
 from unturned_translator.manual_page import ManualPage
+from unturned_translator.map_locations_page import MapLocationsPage
 from unturned_translator.workshop_page import ClearChineseDialog, SchinesePackExportDialog, WorkshopPage
 
 
@@ -183,7 +185,8 @@ class WorkflowUiTests(unittest.TestCase):
 
             settings = QSettings(str(root / "win.ini"), QSettings.Format.IniFormat)
             win = MainWindow(settings=settings)
-            self.assertEqual(win.tabs.count(), 3)
+            self.assertEqual(win.tabs.count(), 4)
+            self.assertEqual(win.tabs.tabText(3), "地图地名汉化")
             win.show()
             win.resize(780, 540)
             self.app.processEvents()
@@ -242,7 +245,70 @@ class WorkflowUiTests(unittest.TestCase):
             dialog.mode_zip.setChecked(True)
             self.assertEqual(dialog.selected_mode(), "zip")
             self.assertFalse(dialog.overwrite_check.isEnabled())
+            # No map nodes in plain asset pack -> map_nodes_card stays hidden
+            self.assertTrue(dialog.map_nodes_card.isHidden())
+            self.assertEqual(dialog.selected_map_node_files(), [])
 
+            dialog.close()
+            batch.close()
+
+    def test_map_locations_page_and_pack_export_map_node_warning(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            map_dir = root / "SampleMap"
+            (map_dir / "Bundles" / "Gun").mkdir(parents=True)
+            (map_dir / "Level.dat").write_bytes(bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0]))  # Medium 2048 (+-1024)
+            (map_dir / "Level.hierarchy").write_text(
+                '"Available_Instance_ID" "5"\n"Items"\n[\n'
+                '\t{\n\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\n\t\t"Instance_ID" "1"\n'
+                '\t\t"Item"\n\t\t{\n\t\t\t"Position" { "X" "100" "Y" "20" "Z" "-200" }\n'
+                '\t\t\t"LocationName" "Town"\n\t\t\t"IsVisibleOnMap" "true"\n\t\t}\n\t}\n'
+                '\t{\n\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\n\t\t"Instance_ID" "2"\n'
+                '\t\t"Item"\n\t\t{\n\t\t\t"Position" { "X" "-2500" "Y" "20" "Z" "2500" }\n'
+                '\t\t\t"LocationName" "Out_Area"\n\t\t\t"IsVisibleOnMap" "true"\n\t\t}\n\t}\n'
+                ']\n',
+                encoding="utf-8",
+            )
+            (map_dir / "Bundles" / "Gun" / "English.dat").write_text("Name Gun\n", encoding="utf-8")
+            (map_dir / "Bundles" / "Gun" / "Schinese.dat").write_text("Name 枪\n", encoding="utf-8")
+
+            settings = QSettings(str(root / "map.ini"), QSettings.Format.IniFormat)
+            page = MapLocationsPage(settings=settings)
+            page.map_path.setText(str(map_dir))
+            page.scan()
+            self.assertEqual(page.table.rowCount(), 2)
+            self.assertEqual(page.table.item(0, 0).text(), "主地图区域")
+            self.assertEqual(page.table.item(1, 0).text(), "其他地名")
+
+            # Filter to main map only
+            page.category_filter.setCurrentIndex(page.category_filter.findData("main"))
+            self.assertEqual(page.table.rowCount(), 1)
+            page.table.item(0, 3).setText("城镇")
+            with patch.object(QMessageBox, "information"):
+                self.assertTrue(page.save_changes())
+            self.assertEqual(load_map_locations(map_dir).nodes[0].name, "城镇")
+            page.close()
+
+            # Check SchinesePackExportDialog detects map node file, defaults unchecked, and warns on multiplayer hash
+            batch = WorkshopPage(None, None, settings=settings)
+            batch.workshop_path.setText(str(map_dir))
+            batch.scan()
+            dialog = SchinesePackExportDialog(
+                batch,
+                root=map_dir,
+                current_subfolder=Path("."),
+                checked_entries=[],
+                visible_entries=batch._visible_entries,
+                all_entries=batch._all_entries,
+            )
+            self.assertFalse(dialog.map_nodes_card.isHidden())
+            self.assertFalse(dialog.include_map_nodes_check.isChecked())
+            self.assertIn("联机", dialog.map_nodes_warning.text())
+            self.assertEqual(dialog.selected_map_node_files(), [])
+
+            dialog.include_map_nodes_check.setChecked(True)
+            self.assertEqual(len(dialog.selected_map_node_files()), 1)
+            self.assertIn("Level.hierarchy", dialog.preview.toPlainText())
             dialog.close()
             batch.close()
 

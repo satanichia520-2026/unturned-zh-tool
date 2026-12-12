@@ -10,7 +10,7 @@
 
 ## 运行与打包方式
 
-- **直接运行成品**：使用打包好的 `dist\unturned-zh-tool-v1.1.0.exe`（免装 Python，双击即可运行；若同目录放置 `Icons` 图片文件夹会自动识别）。
+- **直接运行成品**：使用打包好的 `dist\unturned-zh-tool-v1.2.0.exe`（免装 Python，双击即可运行；若同目录放置 `Icons` 图片文件夹会自动识别）。
 - **源码运行**：双击项目根目录的 `启动未转变者汉化.bat`，或在项目目录运行 `.venv\Scripts\python.exe -m unturned_translator.app`。
 - **重新打包 `.exe`**：在虚拟环境中安装 `pyinstaller` 后运行 `.venv\Scripts\python.exe packaging\build_exe.py`，输出至 `dist/`。
 
@@ -20,7 +20,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e .
 ```
 
-## 三大功能页
+## 四大功能页
 
 ### 1. 批量处理（核心工作台）
 - **父文件夹扫描与目录树**：选择一个父文件夹后，左侧生成多级目录树（标注各目录的 `已译/总数`），点击任意子目录实时切换右侧列表范围。
@@ -32,6 +32,7 @@ python -m venv .venv
 - **导出纯汉化包（仅 `Schinese.dat`）**：
   - 仅提取 `Schinese.dat` 并严格保留原目录层级，不复制 `English.dat`、贴图、模型等大体积资产，适合发布“订阅后手动覆盖”的精简汉化包。
   - 支持按整个父文件夹、当前子目录、已勾选项目或当前筛选列表导出；默认自动跳过“仅英文占位”的未翻译文件，可选导出为文件夹或 `.zip` 压缩包，并禁止写入源父文件夹内部以防污染原文件。
+  - 若识别到目录内含有地图地名节点文件（`Level.hierarchy` / `Environment/Nodes.dat`），弹窗将提示是否附带导出，并明确提醒修改地图节点文件可能影响联机校验（Hash），默认不勾选。
 - **批量清除中文文件**：支持清除当前选中子目录或整个父文件夹内的所有 `Schinese.dat`，执行前显示精确清单与数量确认，绝不触碰 `English.dat` 及其他资产文件。
 
 ### 2. 人工汉化
@@ -44,6 +45,11 @@ python -m venv .venv
   - **复制旧译到新版…**：对新旧英文完全无区别的文件直接复制旧版有效 `Schinese.dat`（默认跳过未译英文占位；覆盖已有文件前自动 `.bak` 备份）。
   - **所选项送入批量处理**：将勾选或筛选项目导入批量页的目录树视图（仅展开相关目录），便于继续整理或导出 Excel。
   - **所选项送入人工汉化**：直接跳转到人工汉化页并保留旧版参考。
+
+### 4. 地图地名汉化（GPS / 纸质地图）
+- 支持离线读取地图根目录的 `Level.hierarchy`（`LocationDevkitNode`）与旧版 `Environment/Nodes.dat`，不再需要进入游戏编辑器逐个修改地名。
+- 结合 `Level.dat` 地图尺寸边界与 `IsVisibleOnMap` 属性，自动区分**主地图区域地名**（置顶展示）与**其他地名**（地图外/副本区/隐藏节点/旧版残留），支持按分类筛选与关键词搜索。
+- 支持表格内直接双击编辑、Excel 导出/导入批量翻译；保存前自动生成 `.bak` 备份，精准替换 `LocationName` 而不改动地图中其他体积块与资产，并可选同步更新旧版 `Environment/Nodes.dat`。
 
 ## 开源协议
 

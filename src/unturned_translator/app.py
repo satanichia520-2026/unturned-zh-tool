@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QTabWidget, QVBoxLayout
 from . import __version__
 from .comparison_page import ComparisonPage
 from .manual_page import ManualPage
+from .map_locations_page import MapLocationsPage
 from .ui_style import APP_STYLESHEET
 from .workshop_page import WorkshopPage
 
@@ -30,10 +31,12 @@ class MainWindow(QMainWindow):
         self.manual_page = ManualPage(settings=self._settings)
         self.workshop_page = WorkshopPage(self.manual_page, self.tabs, settings=self._settings)
         self.comparison_page = ComparisonPage(self.manual_page, self.workshop_page, self.tabs, settings=self._settings)
+        self.map_locations_page = MapLocationsPage(settings=self._settings)
 
         self.tabs.addTab(self.workshop_page, "批量处理")
         self.tabs.addTab(self.manual_page, "人工汉化")
         self.tabs.addTab(self.comparison_page, "版本对照")
+        self.tabs.addTab(self.map_locations_page, "地图地名汉化")
 
         wrapper = QWidget()
         wrapper_layout = QVBoxLayout(wrapper)
@@ -44,6 +47,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if not self.manual_page.persist_before_close():
+            event.ignore()
+            return
+        if not self.map_locations_page.persist_before_close():
             event.ignore()
             return
         self.workshop_page.persist_before_close()
