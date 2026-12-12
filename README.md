@@ -44,3 +44,7 @@ python -m venv .venv
   - **复制旧译到新版…**：对新旧英文完全无区别的文件直接复制旧版有效 `Schinese.dat`（默认跳过未译英文占位；覆盖已有文件前自动 `.bak` 备份）。
   - **所选项送入批量处理**：将勾选或筛选项目导入批量页的目录树视图（仅展开相关目录），便于继续整理或导出 Excel。
   - **所选项送入人工汉化**：直接跳转到人工汉化页并保留旧版参考。
+
+## 开源协议
+
+本项目基于 [GNU General Public License v3.0 (GPLv3)](LICENSE) 开源；界面基于 PySide6（Qt for Python，LGPLv3 / GPLv3）构建。
