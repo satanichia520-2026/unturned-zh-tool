@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QShortcut
+from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtGui import QBrush, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .async_worker import BackgroundTaskRunner, LoadingBanner
 from .core.map_locations import (
     LocationCategory,
     MapLocationDocument,
@@ -31,7 +32,8 @@ from .core.map_locations import (
     read_map_locations_from_xlsx,
     save_map_locations,
 )
-from .ui_style import FlowLayout, make_button, make_card
+from .map_preview_window import MapPreviewWindow
+from .ui_style import FlowLayout, make_button, make_card, theme_brush
 
 
 _CATEGORY_FILTERS = (
@@ -43,12 +45,16 @@ _CATEGORY_FILTERS = (
 
 
 class MapLocationsPage(QWidget):
+    notify_requested = Signal(str, str)
+
     def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
         self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
+        self._runner = BackgroundTaskRunner(self)
         self._doc: MapLocationDocument | None = None
         self._edits: dict[str, str] = {}
         self._visible_nodes: list[MapLocationNode] = []
+        self._preview_window: MapPreviewWindow | None = None
 
         # Top map folder picker card
         path_card = make_card()
@@ -60,10 +66,15 @@ class MapLocationsPage(QWidget):
         last_map = str(self._settings.value("map_locations/root", ""))
         if last_map:
             self.map_path.setText(last_map)
+        self.browse_btn = make_button("浏览…", self._browse_map)
+        self.scan_btn = make_button("扫描读取", self.scan, variant="primary")
         path_layout.addWidget(QLabel("地图目录"))
         path_layout.addWidget(self.map_path, 1)
-        path_layout.addWidget(make_button("浏览…", self._browse_map))
-        path_layout.addWidget(make_button("扫描读取", self.scan, variant="primary"))
+        path_layout.addWidget(self.browse_btn)
+        path_layout.addWidget(self.scan_btn)
+
+        self.loading_banner = LoadingBanner(self)
+        self.loading_banner.cancel_requested.connect(self._runner.cancel)
 
         # Important multiplayer hash warning card
         warn_card = make_card("reviewCard")
@@ -85,6 +96,12 @@ class MapLocationsPage(QWidget):
             self.save_changes,
             variant="primary",
             tooltip="将修改后的地名精准写回 Level.hierarchy（覆盖前自动 .bak 备份）",
+        )
+        self.radar_preview_btn = make_button(
+            "地图雷达预览…",
+            self.open_radar_preview,
+            variant="primary",
+            tooltip="弹出独立地图窗口预览 GPS 卫星图 / 纸质地图及地名实时显示效果",
         )
         self.export_xlsx_btn = make_button(
             "导出 Excel…",
@@ -113,6 +130,7 @@ class MapLocationsPage(QWidget):
         self.sync_nodes_check.setToolTip("若地图同时存在旧版 Environment/Nodes.dat，保存时同步更新对应地点名")
         for widget in (
             self.save_btn,
+            self.radar_preview_btn,
             self.export_xlsx_btn,
             self.import_xlsx_btn,
             self.revert_selected_btn,
@@ -164,6 +182,7 @@ class MapLocationsPage(QWidget):
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.table.itemChanged.connect(self._on_cell_edited)
+        self.table.currentCellChanged.connect(self._on_current_row_changed)
 
         table_card = make_card()
         table_layout = QVBoxLayout(table_card)
@@ -178,6 +197,7 @@ class MapLocationsPage(QWidget):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
         layout.addWidget(path_card)
+        layout.addWidget(self.loading_banner)
         layout.addWidget(warn_card)
         layout.addWidget(toolbar_card)
         layout.addLayout(filter_bar)
@@ -187,11 +207,45 @@ class MapLocationsPage(QWidget):
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self.save_changes)
         self._update_controls()
 
+    def _auto_scan_enabled(self) -> bool:
+        val = self._settings.value("prefs/auto_scan", True)
+        return val if isinstance(val, bool) else str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+    def _default_browse_dir(self) -> str:
+        current = self.map_path.text().strip()
+        if current:
+            return current
+        game = str(self._settings.value("paths/unturned_game", "")).strip()
+        if game:
+            maps_dir = Path(game) / "Maps"
+            if maps_dir.is_dir():
+                return str(maps_dir)
+            return game
+        return str(self._settings.value("paths/unturned_workshop", ""))
+
+    def _set_busy(self, busy: bool) -> None:
+        self.browse_btn.setEnabled(not busy)
+        self.scan_btn.setEnabled(not busy)
+        self.scan_btn.setText("读取中…" if busy else "扫描读取")
+        self.map_path.setEnabled(not busy)
+        if busy:
+            self.save_btn.setEnabled(False)
+            self.radar_preview_btn.setEnabled(False)
+            self.export_xlsx_btn.setEnabled(False)
+            self.import_xlsx_btn.setEnabled(False)
+            self.revert_selected_btn.setEnabled(False)
+            self.revert_all_btn.setEnabled(False)
+        else:
+            self._update_controls()
+
     def _browse_map(self) -> None:
-        selected = QFileDialog.getExistingDirectory(self, "选择地图根目录", self.map_path.text())
+        if self._runner.is_running:
+            return
+        selected = QFileDialog.getExistingDirectory(self, "选择地图根目录", self._default_browse_dir())
         if selected:
             self.map_path.setText(selected)
-            self.scan()
+            if self._auto_scan_enabled():
+                self.scan()
 
     def _dirty_changes(self) -> dict[str, str]:
         if self._doc is None:
@@ -203,6 +257,8 @@ class MapLocationsPage(QWidget):
         }
 
     def scan(self) -> None:
+        if self._runner.is_running:
+            return
         if self._dirty_changes():
             answer = QMessageBox.question(
                 self,
@@ -220,22 +276,50 @@ class MapLocationsPage(QWidget):
             return
 
         root = Path(text)
-        try:
-            doc = load_map_locations(root)
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "读取失败", str(exc))
-            return
+        self._set_busy(True)
+        self.loading_banner.start(f"正在解析地图地名：{root.name or root} …")
 
-        self._doc = doc
-        self._edits = {node.node_id: node.name for node in doc.nodes}
-        self._settings.setValue("map_locations/root", str(root))
-        self.sync_nodes_check.setEnabled(doc.nodes_dat_parsed)
-        if not doc.nodes_dat_parsed:
-            self.sync_nodes_check.setChecked(False)
-        else:
-            self.sync_nodes_check.setChecked(True)
+        def _work(progress_cb, _cancel_check):
+            progress_cb(0, 0, f"正在解析 {root.name or root} 的地图地名节点…")
+            return load_map_locations(root)
+
+        def _done(doc: MapLocationDocument) -> None:
+            self.loading_banner.finish()
+            self._doc = doc
+            self._edits = {node.node_id: node.name for node in doc.nodes}
+            self._settings.setValue("map_locations/root", str(root))
+            self.sync_nodes_check.setEnabled(doc.nodes_dat_parsed)
+            self.sync_nodes_check.setChecked(doc.nodes_dat_parsed)
+            self._apply_filters()
+            self._set_busy(False)
+            self._sync_preview_window()
+            self.notify_requested.emit(
+                f"地图读取完成：主地图 {doc.main_count} 个，其他地名 {doc.other_count} 个", "success"
+            )
+
+        def _fail(message: str) -> None:
+            self.loading_banner.finish()
+            self._set_busy(False)
+            QMessageBox.warning(self, "读取失败", message)
+
+        def _cancelled() -> None:
+            self.loading_banner.finish()
+            self._set_busy(False)
+            self.notify_requested.emit("已取消地图地名读取", "warning")
+
+        self._runner.start(
+            _work,
+            on_progress=self.loading_banner.update_progress,
+            on_finished=_done,
+            on_failed=_fail,
+            on_cancelled=_cancelled,
+        )
+
+    def wait_for_scan(self, timeout_ms: int = 10000) -> bool:
+        return self._runner.wait_until_idle(timeout_ms)
+
+    def refresh_theme(self) -> None:
         self._apply_filters()
-        self._update_controls()
 
     def _matches_node(self, node: MapLocationNode) -> bool:
         mode = self.category_filter.currentData()
@@ -281,7 +365,7 @@ class MapLocationsPage(QWidget):
             cat_item = QTableWidgetItem(str(node.category))
             cat_item.setFlags(ro_flags)
             cat_item.setBackground(
-                QBrush(QColor("#dcfce7")) if node.category is LocationCategory.MAIN_MAP else QBrush(QColor("#fef3c7"))
+                theme_brush("success") if node.category is LocationCategory.MAIN_MAP else theme_brush("warning")
             )
 
             id_item = QTableWidgetItem(node.display_id)
@@ -315,7 +399,7 @@ class MapLocationsPage(QWidget):
         font = QFont(item.font())
         font.setBold(is_dirty)
         item.setFont(font)
-        item.setBackground(QBrush(QColor("#dbeafe")) if is_dirty else QBrush())
+        item.setBackground(theme_brush("info") if is_dirty else QBrush())
 
     def _on_cell_edited(self, item: QTableWidgetItem) -> None:
         if item.column() != 3 or self._doc is None:
@@ -333,6 +417,46 @@ class MapLocationsPage(QWidget):
         self.table.blockSignals(False)
         self._update_summary()
         self._update_controls()
+        self._sync_preview_window()
+
+    def _on_current_row_changed(self, row: int, *_args) -> None:
+        if self._preview_window is None or not self._preview_window.isVisible():
+            return
+        if 0 <= row < len(self._visible_nodes):
+            self._preview_window.focus_node(self._visible_nodes[row].node_id)
+
+    def _sync_preview_window(self) -> None:
+        if self._doc is None or self._preview_window is None or not self._preview_window.isVisible():
+            return
+        self._preview_window.update_edits(self._doc, self._edits)
+
+    def open_radar_preview(self) -> None:
+        if self._doc is None:
+            QMessageBox.information(self, "请先读取地图", "请先选择地图根目录并点击“扫描读取”。")
+            return
+        if self._preview_window is None:
+            self._preview_window = MapPreviewWindow(self)
+            self._preview_window.node_clicked.connect(self._select_node_by_id)
+        self._preview_window.load_document(self._doc, self._edits)
+        row = self.table.currentRow()
+        if 0 <= row < len(self._visible_nodes):
+            self._preview_window.focus_node(self._visible_nodes[row].node_id)
+        self._preview_window.show()
+        self._preview_window.raise_()
+        self._preview_window.activateWindow()
+
+    def _select_node_by_id(self, node_id: str) -> None:
+        if self._doc is None:
+            return
+        if not any(n.node_id == node_id for n in self._visible_nodes):
+            self.category_filter.setCurrentIndex(0)
+            self.search_input.clear()
+        for row, node in enumerate(self._visible_nodes):
+            if node.node_id == node_id:
+                self.table.setCurrentCell(row, 3)
+                self.table.scrollToItem(self.table.item(row, 3))
+                self.raise_()
+                break
 
     def _update_summary(self) -> None:
         if self._doc is None:
@@ -355,6 +479,7 @@ class MapLocationsPage(QWidget):
         has_doc = self._doc is not None and bool(self._doc.nodes)
         dirty = bool(self._dirty_changes())
         self.save_btn.setEnabled(has_doc and dirty)
+        self.radar_preview_btn.setEnabled(has_doc)
         self.export_xlsx_btn.setEnabled(has_doc)
         self.import_xlsx_btn.setEnabled(has_doc)
         self.revert_selected_btn.setEnabled(has_doc)
@@ -382,6 +507,7 @@ class MapLocationsPage(QWidget):
         self.table.blockSignals(False)
         self._update_summary()
         self._update_controls()
+        self._sync_preview_window()
 
     def revert_all(self) -> None:
         if self._doc is None:
@@ -389,6 +515,7 @@ class MapLocationsPage(QWidget):
         self._edits = {node.node_id: node.name for node in self._doc.nodes}
         self._apply_filters()
         self._update_controls()
+        self._sync_preview_window()
 
     def save_changes(self) -> bool:
         if self._doc is None:
@@ -413,6 +540,7 @@ class MapLocationsPage(QWidget):
         self._edits = {node.node_id: node.name for node in self._doc.nodes}
         self._apply_filters()
         self._update_controls()
+        self._sync_preview_window()
 
         written_files: list[str] = []
         if result.hierarchy_written:
@@ -425,6 +553,7 @@ class MapLocationsPage(QWidget):
             f"已更新 {result.updated_count} 处地图地名并写入：{'、'.join(written_files)}\n"
             f"（覆盖前已自动创建 .bak 备份）",
         )
+        self.notify_requested.emit(f"已保存 {result.updated_count} 处地图地名", "success")
         return True
 
     def export_excel(self) -> None:
@@ -473,15 +602,25 @@ class MapLocationsPage(QWidget):
                 applied += 1
         self._apply_filters()
         self._update_controls()
+        self._sync_preview_window()
         QMessageBox.information(
             self,
             "Excel 导入完成",
             f"已将 {applied} 条地名译文填入表格（尚未写入地图文件）。\n请核对无误后点击“保存修改 (Ctrl+S)”写入。",
         )
 
+    def closeEvent(self, event) -> None:
+        self._runner.stop_and_wait(2000)
+        if self._preview_window is not None:
+            self._preview_window.close()
+        super().closeEvent(event)
+
     def persist_before_close(self) -> bool:
+        self._runner.stop_and_wait(2000)
         changes = self._dirty_changes()
         if not changes:
+            if self._preview_window is not None:
+                self._preview_window.close()
             return True
         answer = QMessageBox.question(
             self,
@@ -493,5 +632,10 @@ class MapLocationsPage(QWidget):
         if answer == QMessageBox.StandardButton.Cancel:
             return False
         if answer == QMessageBox.StandardButton.Yes:
-            return self.save_changes()
+            saved = self.save_changes()
+            if saved and self._preview_window is not None:
+                self._preview_window.close()
+            return saved
+        if self._preview_window is not None:
+            self._preview_window.close()
         return True

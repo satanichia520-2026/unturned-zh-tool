@@ -8,9 +8,10 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 import zipfile
 
+from . import OperationCancelled, fast_find_files
 from .dat import read_dat
 
 if TYPE_CHECKING:
@@ -140,27 +141,37 @@ def inspect_workshop_file(source: Path, relative_path: Path) -> WorkshopEntry:
     )
 
 
-def scan_workshop_entries(root: Path) -> list[WorkshopEntry]:
+def scan_workshop_entries(
+    root: Path,
+    *,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> list[WorkshopEntry]:
     """Scan all English.dat files under root and inspect their translation statuses."""
     root = Path(root)
     if not root.is_dir():
         raise ValueError(f"文件夹不存在：{root}")
-    sources = sorted(
-        (path for path in root.rglob("*") if path.is_file() and path.name.lower() == "english.dat"),
-        key=lambda p: str(p).lower(),
-    )
-    return [inspect_workshop_file(source, source.relative_to(root)) for source in sources]
+    if progress_cb is not None:
+        progress_cb(0, 0, "正在遍历目录查找 English.dat…")
+    sources = fast_find_files(root, "english.dat", cancel_check=cancel_check)
+    total = len(sources)
+    entries: list[WorkshopEntry] = []
+    for idx, source in enumerate(sources, 1):
+        if cancel_check is not None and (idx & 15) == 0 and cancel_check():
+            raise OperationCancelled("已取消扫描")
+        entries.append(inspect_workshop_file(source, source.relative_to(root)))
+        if progress_cb is not None and (idx == total or idx % 20 == 0):
+            progress_cb(idx, total, f"正在解析翻译状态：{idx} / {total}")
+    return entries
 
 
-def find_schinese_files(root: Path) -> list[Path]:
+def find_schinese_files(
+    root: Path,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> list[Path]:
     """Find all Schinese.dat files under root (including orphan ones without English.dat)."""
-    root = Path(root)
-    if not root.is_dir():
-        raise ValueError(f"文件夹不存在：{root}")
-    return sorted(
-        (path for path in root.rglob("*") if path.is_file() and path.name.lower() == "schinese.dat"),
-        key=lambda p: str(p).lower(),
-    )
+    return fast_find_files(Path(root), "schinese.dat", cancel_check=cancel_check)
 
 
 def delete_schinese_files(paths: list[Path], *, allowed_root: Path) -> tuple[int, list[tuple[Path, str]]]:

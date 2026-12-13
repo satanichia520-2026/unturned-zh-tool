@@ -7,7 +7,9 @@ import tempfile
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Callable
 
+from . import OperationCancelled
 from .comparison import Change, FileDifference, compare_files
 from .dat import DatDocument, read_dat
 from .export import backup_file
@@ -232,8 +234,21 @@ def inspect_difference(difference: FileDifference) -> ComparisonInspection:
     )
 
 
-def inspect_differences(differences: list[FileDifference]) -> list[ComparisonInspection]:
-    return [inspect_difference(difference) for difference in differences]
+def inspect_differences(
+    differences: list[FileDifference],
+    *,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> list[ComparisonInspection]:
+    total = len(differences)
+    results: list[ComparisonInspection] = []
+    for idx, difference in enumerate(differences, 1):
+        if cancel_check is not None and (idx & 15) == 0 and cancel_check():
+            raise OperationCancelled("已取消对照分析")
+        results.append(inspect_difference(difference))
+        if progress_cb is not None and (idx == total or idx % 20 == 0):
+            progress_cb(idx, total, f"正在分析译文差异：{idx} / {total}")
+    return results
 
 
 def direct_copy_candidates(

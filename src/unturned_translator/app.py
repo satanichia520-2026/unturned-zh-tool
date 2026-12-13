@@ -13,7 +13,8 @@ from . import __version__
 from .comparison_page import ComparisonPage
 from .manual_page import ManualPage
 from .map_locations_page import MapLocationsPage
-from .ui_style import APP_STYLESHEET
+from .settings_page import SettingsPage
+from .ui_style import ToastBanner, apply_theme, load_theme_config
 from .workshop_page import WorkshopPage
 
 
@@ -21,8 +22,10 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
         self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
+        apply_theme(load_theme_config(self._settings))
+
         self.setWindowTitle(f"未转变者汉化 v{__version__}")
-        self.resize(1160, 740)
+        self.resize(1180, 760)
         self.setMinimumSize(780, 540)
         if saved_geom := self._settings.value("window/geometry"):
             self.restoreGeometry(saved_geom)
@@ -32,18 +35,49 @@ class MainWindow(QMainWindow):
         self.workshop_page = WorkshopPage(self.manual_page, self.tabs, settings=self._settings)
         self.comparison_page = ComparisonPage(self.manual_page, self.workshop_page, self.tabs, settings=self._settings)
         self.map_locations_page = MapLocationsPage(settings=self._settings)
+        self.settings_page = SettingsPage(settings=self._settings)
 
         self.tabs.addTab(self.workshop_page, "批量处理")
         self.tabs.addTab(self.manual_page, "人工汉化")
         self.tabs.addTab(self.comparison_page, "版本对照")
         self.tabs.addTab(self.map_locations_page, "地图地名汉化")
+        self.tabs.addTab(self.settings_page, "设置")
 
         wrapper = QWidget()
         wrapper_layout = QVBoxLayout(wrapper)
         wrapper_layout.setContentsMargins(10, 10, 10, 8)
         wrapper_layout.addWidget(self.tabs)
         self.setCentralWidget(wrapper)
-        self.statusBar().showMessage("English.dat 始终只读｜保存 Schinese.dat 支持半成品写入并在覆盖前自动 .bak 备份")
+        self.statusBar().showMessage("English.dat 始终只读｜后台异步扫描不卡顿｜保存覆盖前自动 .bak 备份")
+
+        self.toast = ToastBanner(self)
+        self.settings_page.theme_changed.connect(self._on_theme_changed)
+        self.settings_page.preview_settings_changed.connect(self.manual_page.apply_preview_settings)
+        self.settings_page.paths_changed.connect(self.manual_page.apply_preview_settings)
+        for page in (
+            self.workshop_page,
+            self.manual_page,
+            self.comparison_page,
+            self.map_locations_page,
+            self.settings_page,
+        ):
+            page.notify_requested.connect(self.show_toast)
+
+    def _on_theme_changed(self) -> None:
+        self.workshop_page.refresh_theme()
+        self.manual_page.refresh_theme()
+        self.comparison_page.refresh_theme()
+        self.map_locations_page.refresh_theme()
+
+    def show_toast(self, message: str, tone: str = "info") -> None:
+        self.statusBar().showMessage(message, 5000)
+        if self.settings_page.toast_enabled():
+            self.toast.show_message(message, tone=tone)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "toast"):
+            self.toast.reposition()
 
     def closeEvent(self, event) -> None:
         if not self.manual_page.persist_before_close():
@@ -67,7 +101,6 @@ def _app_icon() -> QIcon:
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setStyleSheet(APP_STYLESHEET)
     icon = _app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)

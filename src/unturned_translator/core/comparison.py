@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
+from typing import Callable
+
+from . import OperationCancelled, fast_find_files
 
 
 class Change(StrEnum):
@@ -42,23 +45,36 @@ def compare_files(old_file: Path, new_file: Path) -> FileDifference:
     return FileDifference(Path(new_file.name), change, old_file, new_file)
 
 
-def _english_files(root: Path) -> dict[Path, Path]:
-    if not root.is_dir():
-        raise ValueError(f"文件夹不存在：{root}")
-    return {
-        path.relative_to(root): path
-        for path in root.rglob("*")
-        if path.is_file() and path.name.lower() == "english.dat"
-    }
+def _english_files(
+    root: Path,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> dict[Path, Path]:
+    sources = fast_find_files(root, "english.dat", cancel_check=cancel_check)
+    return {path.relative_to(root): path for path in sources}
 
 
-def compare_folders(old_root: Path, new_root: Path) -> list[FileDifference]:
+def compare_folders(
+    old_root: Path,
+    new_root: Path,
+    *,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> list[FileDifference]:
     """Compare English.dat files by their relative path under two selected roots."""
     old_root, new_root = Path(old_root), Path(new_root)
-    old_files = _english_files(old_root)
-    new_files = _english_files(new_root)
+    if progress_cb is not None:
+        progress_cb(0, 0, "正在扫描旧版目录…")
+    old_files = _english_files(old_root, cancel_check=cancel_check)
+    if progress_cb is not None:
+        progress_cb(0, 0, "正在扫描新版目录…")
+    new_files = _english_files(new_root, cancel_check=cancel_check)
+    all_keys = sorted(old_files.keys() | new_files.keys(), key=lambda p: str(p).lower())
+    total = len(all_keys)
     differences: list[FileDifference] = []
-    for relative_path in sorted(old_files.keys() | new_files.keys(), key=lambda p: str(p).lower()):
+    for idx, relative_path in enumerate(all_keys, 1):
+        if cancel_check is not None and (idx & 15) == 0 and cancel_check():
+            raise OperationCancelled("已取消对照")
         old_path = old_files.get(relative_path)
         new_path = new_files.get(relative_path)
         if old_path is None:
@@ -68,4 +84,6 @@ def compare_folders(old_root: Path, new_root: Path) -> list[FileDifference]:
         else:
             change = Change.UNCHANGED if _digest(old_path) == _digest(new_path) else Change.MODIFIED
         differences.append(FileDifference(relative_path, change, old_path, new_path))
+        if progress_cb is not None and (idx == total or idx % 25 == 0):
+            progress_cb(idx, total, f"正在比对文件：{idx} / {total}")
     return differences

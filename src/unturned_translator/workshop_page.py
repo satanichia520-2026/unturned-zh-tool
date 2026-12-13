@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, Qt, QUrl
-from PySide6.QtGui import QBrush, QColor, QDesktopServices
+from PySide6.QtCore import QEvent, QSettings, Qt, QUrl, Signal
+from PySide6.QtGui import QBrush, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .async_worker import BackgroundTaskRunner, LoadingBanner
 from .core.comparison import FileDifference
 from .core.excel import (
     EXCEL_COLUMNS,
@@ -52,7 +53,7 @@ from .core.workshop import (
     scan_workshop_entries,
 )
 from .manual_page import ManualQueueItem
-from .ui_style import FlowLayout, make_button, make_card
+from .ui_style import FlowLayout, SegmentedProgressBar, make_button, make_card, theme_brush
 
 
 _STATUS_FILTERS = (
@@ -569,11 +570,14 @@ class ClearChineseDialog(QDialog):
 
 
 class WorkshopPage(QWidget):
+    notify_requested = Signal(str, str)
+
     def __init__(self, manual_page, tabs, settings: QSettings | None = None) -> None:
         super().__init__()
         self.manual_page = manual_page
         self.tabs = tabs
         self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
+        self._runner = BackgroundTaskRunner(self)
         self._root: Path | None = None
         self._all_entries: list[WorkshopEntry] = []
         self._visible_entries: list[WorkshopEntry] = []
@@ -595,10 +599,16 @@ class WorkshopPage(QWidget):
         last_folder = str(self._settings.value("workshop/root", ""))
         if last_folder:
             self.workshop_path.setText(last_folder)
+        self.browse_btn = make_button("浏览…", self._browse_root)
+        self.scan_btn = make_button("扫描刷新", self.scan, variant="primary")
         path_layout.addWidget(QLabel("父文件夹"))
         path_layout.addWidget(self.workshop_path, 1)
-        path_layout.addWidget(make_button("浏览…", self._browse_root))
-        path_layout.addWidget(make_button("扫描刷新", self.scan, variant="primary"))
+        path_layout.addWidget(self.browse_btn)
+        path_layout.addWidget(self.scan_btn)
+
+        # Inline non-blocking async loading banner
+        self.loading_banner = LoadingBanner(self)
+        self.loading_banner.cancel_requested.connect(self._runner.cancel)
 
         # Comparison import banner (hidden unless fed from ComparisonPage)
         self.banner_card = make_card("bannerCard")
@@ -606,8 +616,9 @@ class WorkshopPage(QWidget):
         banner_layout.setContentsMargins(12, 8, 12, 8)
         self.banner_label = QLabel("")
         self.banner_label.setWordWrap(True)
+        self.restore_full_btn = make_button("恢复完整目录", self.scan, variant="subtle")
         banner_layout.addWidget(self.banner_label, 1)
-        banner_layout.addWidget(make_button("恢复完整目录", self.scan, variant="subtle"))
+        banner_layout.addWidget(self.restore_full_btn)
         self.banner_card.setHidden(True)
 
         # Responsive FlowLayout toolbar
@@ -672,6 +683,8 @@ class WorkshopPage(QWidget):
         self.summary = QLabel("请选择父文件夹后点击“扫描刷新”，或从“版本对照”页送入项目。")
         self.summary.setObjectName("statusPill")
         self.summary.setWordWrap(True)
+        self.progress_bar = SegmentedProgressBar()
+        self.progress_bar.setHidden(True)
 
         # Left pane: Folder Tree
         self.folder_tree = QTreeWidget()
@@ -729,10 +742,12 @@ class WorkshopPage(QWidget):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
         layout.addWidget(path_card)
+        layout.addWidget(self.loading_banner)
         layout.addWidget(self.banner_card)
         layout.addWidget(toolbar_card)
         layout.addLayout(filter_bar)
         layout.addWidget(self.summary)
+        layout.addWidget(self.progress_bar)
         layout.addWidget(self.main_splitter, 1)
 
     def eventFilter(self, watched, event) -> bool:
@@ -754,34 +769,92 @@ class WorkshopPage(QWidget):
                     return True
         return super().eventFilter(watched, event)
 
+    def _auto_scan_enabled(self) -> bool:
+        val = self._settings.value("prefs/auto_scan", True)
+        return val if isinstance(val, bool) else str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+    def _set_busy(self, busy: bool) -> None:
+        self.browse_btn.setEnabled(not busy)
+        self.scan_btn.setEnabled(not busy)
+        self.scan_btn.setText("扫描中…" if busy else "扫描刷新")
+        self.restore_full_btn.setEnabled(not busy)
+        self.workshop_path.setEnabled(not busy)
+        for btn in (
+            self.open_manual_btn,
+            self.export_excel_btn,
+            self.import_excel_btn,
+            self.export_pack_btn,
+            self.clear_zh_btn,
+        ):
+            btn.setEnabled(not busy)
+
     def _browse_root(self) -> None:
-        selected = QFileDialog.getExistingDirectory(self, "选择父文件夹", self.workshop_path.text())
+        if self._runner.is_running:
+            return
+        start_dir = self.workshop_path.text().strip() or str(self._settings.value("paths/unturned_workshop", ""))
+        selected = QFileDialog.getExistingDirectory(self, "选择父文件夹", start_dir)
         if selected:
             self.workshop_path.setText(selected)
-            self.scan()
+            if self._auto_scan_enabled():
+                self.scan()
 
     def scan(self) -> None:
+        if self._runner.is_running:
+            return
         text = self.workshop_path.text().strip()
         if not text:
             QMessageBox.information(self, "选择文件夹", "请先选择父文件夹。")
             return
         root = Path(text)
-        try:
-            entries = scan_workshop_entries(root)
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "扫描失败", str(exc))
+        if not root.is_dir():
+            QMessageBox.warning(self, "扫描失败", f"文件夹不存在：{root}")
             return
 
-        self._root = root
-        self._settings.setValue("workshop/root", str(root))
-        self._all_entries = entries
-        self._checked_sources = set()
-        self._selected_folder = Path(".")
-        self._comparison_mode = False
-        self._comparison_differences = {}
-        self.banner_card.setHidden(True)
-        self._rebuild_folder_tree()
+        self._set_busy(True)
+        self.loading_banner.start(f"正在扫描：{root.name or root} …")
+
+        def _work(progress_cb, cancel_check):
+            return scan_workshop_entries(root, progress_cb=progress_cb, cancel_check=cancel_check)
+
+        def _done(entries: list[WorkshopEntry]) -> None:
+            self.loading_banner.finish()
+            self._set_busy(False)
+            self._root = root
+            self._settings.setValue("workshop/root", str(root))
+            self._all_entries = entries
+            self._checked_sources = set()
+            self._selected_folder = Path(".")
+            self._comparison_mode = False
+            self._comparison_differences = {}
+            self.banner_card.setHidden(True)
+            self._rebuild_folder_tree()
+            self._apply_filters()
+            self.notify_requested.emit(f"扫描完成：共找到 {len(entries)} 个 English.dat", "success")
+
+        def _fail(message: str) -> None:
+            self.loading_banner.finish()
+            self._set_busy(False)
+            QMessageBox.warning(self, "扫描失败", message)
+
+        def _cancelled() -> None:
+            self.loading_banner.finish()
+            self._set_busy(False)
+            self.notify_requested.emit("已取消目录扫描", "warning")
+
+        self._runner.start(
+            _work,
+            on_progress=self.loading_banner.update_progress,
+            on_finished=_done,
+            on_failed=_fail,
+            on_cancelled=_cancelled,
+        )
+
+    def wait_for_scan(self, timeout_ms: int = 10000) -> bool:
+        return self._runner.wait_until_idle(timeout_ms)
+
+    def refresh_theme(self) -> None:
         self._apply_filters()
+        self.progress_bar.update()
 
     def load_comparison_items(
         self,
@@ -922,13 +995,13 @@ class WorkshopPage(QWidget):
     @staticmethod
     def _status_tint(status: TranslationStatus) -> QBrush | None:
         if status is TranslationStatus.TRANSLATED:
-            return QBrush(QColor("#dcfce7"))
+            return theme_brush("success")
         if status is TranslationStatus.PARTIAL:
-            return QBrush(QColor("#fef3c7"))
+            return theme_brush("warning")
         if status is TranslationStatus.UNTRANSLATED_PLACEHOLDER:
-            return QBrush(QColor("#ffedd5"))
+            return theme_brush("orange")
         if status is TranslationStatus.NEEDS_CHECK:
-            return QBrush(QColor("#fee2e2"))
+            return theme_brush("danger")
         return None
 
     def _on_item_check_changed(self, item: QTableWidgetItem) -> None:
@@ -947,6 +1020,7 @@ class WorkshopPage(QWidget):
     def _update_summary(self) -> None:
         if not self._all_entries:
             self.summary.setText("当前目录没有找到 English.dat。")
+            self.progress_bar.setHidden(True)
             return
         counts = Counter(e.status for e in self._all_entries)
         untranslated = counts[TranslationStatus.UNTRANSLATED] + counts[TranslationStatus.UNTRANSLATED_PLACEHOLDER]
@@ -956,6 +1030,14 @@ class WorkshopPage(QWidget):
             f"已勾选 {len(self._checked_sources)} 项  ｜  "
             f"总计：已译 {counts[TranslationStatus.TRANSLATED]}，部分 {counts[TranslationStatus.PARTIAL]}，"
             f"未译 {untranslated}，需核对 {counts[TranslationStatus.NEEDS_CHECK]}"
+        )
+        self.progress_bar.setHidden(False)
+        self.progress_bar.set_counts(
+            translated=counts[TranslationStatus.TRANSLATED],
+            partial=counts[TranslationStatus.PARTIAL],
+            placeholder=counts[TranslationStatus.UNTRANSLATED_PLACEHOLDER],
+            needs_check=counts[TranslationStatus.NEEDS_CHECK],
+            total=len(self._all_entries),
         )
 
     def select_all_visible(self) -> None:
@@ -1214,6 +1296,11 @@ class WorkshopPage(QWidget):
         self._rebuild_folder_tree()
         self._apply_filters()
 
+    def closeEvent(self, event) -> None:
+        self._runner.stop_and_wait(2000)
+        super().closeEvent(event)
+
     def persist_before_close(self) -> None:
+        self._runner.stop_and_wait(2000)
         self._settings.setValue("workshop/splitter", self.main_splitter.saveState())
         self._settings.sync()

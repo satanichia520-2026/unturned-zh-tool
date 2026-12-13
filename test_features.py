@@ -4,6 +4,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from unturned_translator.core import OperationCancelled
 from unturned_translator.core.comparison import compare_files, compare_folders
 from unturned_translator.core.dat import read_dat
 from unturned_translator.core.excel import (
@@ -28,6 +29,14 @@ from unturned_translator.core.migration import (
     copy_old_translation,
     direct_copy_candidates,
     inspect_differences,
+)
+from unturned_translator.core.steam import (
+    detect_icons_path,
+    detect_unturned_paths,
+    parse_library_folders_vdf,
+    validate_game_path,
+    validate_icons_path,
+    validate_workshop_path,
 )
 from unturned_translator.core.workshop import (
     SchineseExportItem,
@@ -523,6 +532,57 @@ class CoreFeatureTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "附带地图节点仅允许"):
                 export_schinese_pack(map_dir, col.items, out_dir / "bad", extra_map_files=[bad_mf])
+
+    def test_steam_vdf_detection_and_path_validators_and_scan_cancel(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            steam = root / "Steam"
+            lib2 = root / "GameDrive" / "SteamLibrary"
+            (steam / "steamapps").mkdir(parents=True)
+            (lib2 / "steamapps" / "common" / "Unturned" / "Maps" / "PEI").mkdir(parents=True)
+            (lib2 / "steamapps" / "common" / "Unturned" / "Unturned.exe").write_bytes(b"MZ")
+            (lib2 / "steamapps" / "workshop" / "content" / "304930" / "123456").mkdir(parents=True)
+            (lib2 / "steamapps" / "workshop" / "content" / "304930" / "987654").mkdir(parents=True)
+
+            vdf = steam / "steamapps" / "libraryfolders.vdf"
+            escaped_steam = str(steam).replace("\\", "\\\\")
+            escaped_lib2 = str(lib2).replace("\\", "\\\\")
+            vdf.write_text(
+                '"libraryfolders"\n{\n'
+                f'\t"0"\n\t{{\n\t\t"path"\t\t"{escaped_steam}"\n\t}}\n'
+                f'\t"1"\n\t{{\n\t\t"path"\t\t"{escaped_lib2}"\n\t}}\n'
+                '}\n',
+                encoding="utf-8",
+            )
+
+            libs = parse_library_folders_vdf(vdf)
+            self.assertEqual(len(libs), 2)
+
+            detected = detect_unturned_paths(extra_steam_roots=[steam])
+            self.assertEqual(detected.game_path, lib2 / "steamapps" / "common" / "Unturned")
+            self.assertEqual(detected.workshop_path, lib2 / "steamapps" / "workshop" / "content" / "304930")
+
+            gv = validate_game_path(str(detected.game_path))
+            self.assertTrue(gv.valid)
+            self.assertEqual(gv.item_count, 1)
+
+            wv = validate_workshop_path(str(detected.workshop_path))
+            self.assertTrue(wv.valid)
+            self.assertEqual(wv.item_count, 2)
+
+            # Auto-detect Extras/Icons inside Unturned game dir
+            icons_dir = detected.game_path / "Extras" / "Icons"
+            icons_dir.mkdir(parents=True)
+            (icons_dir / "5124_0.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            found_icons = detect_icons_path(detected.game_path)
+            self.assertEqual(found_icons, icons_dir)
+            iv = validate_icons_path(str(found_icons))
+            self.assertTrue(iv.valid)
+            self.assertEqual(iv.item_count, 1)
+
+            # Verify scan cancellation raises OperationCancelled promptly
+            with self.assertRaises(OperationCancelled):
+                scan_workshop_entries(lib2, cancel_check=lambda: True)
 
 
 if __name__ == "__main__":

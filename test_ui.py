@@ -7,6 +7,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QTabWidget
 
@@ -16,6 +17,8 @@ from unturned_translator.core.dat import read_dat
 from unturned_translator.core.map_locations import load_map_locations
 from unturned_translator.manual_page import ManualPage
 from unturned_translator.map_locations_page import MapLocationsPage
+from unturned_translator.settings_page import SettingsPage
+from unturned_translator.ui_style import ThemeConfig, get_active_theme, load_theme_config
 from unturned_translator.workshop_page import ClearChineseDialog, SchinesePackExportDialog, WorkshopPage
 
 
@@ -45,6 +48,7 @@ class WorkflowUiTests(unittest.TestCase):
 
             batch.workshop_path.setText(str(ws))
             batch.scan()
+            self.assertTrue(batch.wait_for_scan())
             self.assertEqual(batch.table.rowCount(), 2)
 
             # Filter to untranslated placeholder -> only NPCs/Talk
@@ -125,6 +129,7 @@ class WorkflowUiTests(unittest.TestCase):
             compare.old_path.setText(str(old))
             compare.new_path.setText(str(new))
             compare._compare()
+            self.assertTrue(compare.wait_for_compare())
             self.assertEqual(compare.results.topLevelItemCount(), 4)
 
             # One-click copy skips placeholder and copies only Items/Same
@@ -185,8 +190,9 @@ class WorkflowUiTests(unittest.TestCase):
 
             settings = QSettings(str(root / "win.ini"), QSettings.Format.IniFormat)
             win = MainWindow(settings=settings)
-            self.assertEqual(win.tabs.count(), 4)
+            self.assertEqual(win.tabs.count(), 5)
             self.assertEqual(win.tabs.tabText(3), "地图地名汉化")
+            self.assertEqual(win.tabs.tabText(4), "设置")
             win.show()
             win.resize(780, 540)
             self.app.processEvents()
@@ -217,6 +223,7 @@ class WorkflowUiTests(unittest.TestCase):
             batch = WorkshopPage(None, None, settings=settings)
             batch.workshop_path.setText(str(ws))
             batch.scan()
+            self.assertTrue(batch.wait_for_scan())
 
             dialog = SchinesePackExportDialog(
                 batch,
@@ -276,6 +283,7 @@ class WorkflowUiTests(unittest.TestCase):
             page = MapLocationsPage(settings=settings)
             page.map_path.setText(str(map_dir))
             page.scan()
+            self.assertTrue(page.wait_for_scan())
             self.assertEqual(page.table.rowCount(), 2)
             self.assertEqual(page.table.item(0, 0).text(), "主地图区域")
             self.assertEqual(page.table.item(1, 0).text(), "其他地名")
@@ -293,6 +301,7 @@ class WorkflowUiTests(unittest.TestCase):
             batch = WorkshopPage(None, None, settings=settings)
             batch.workshop_path.setText(str(map_dir))
             batch.scan()
+            self.assertTrue(batch.wait_for_scan())
             dialog = SchinesePackExportDialog(
                 batch,
                 root=map_dir,
@@ -311,6 +320,106 @@ class WorkflowUiTests(unittest.TestCase):
             self.assertIn("Level.hierarchy", dialog.preview.toPlainText())
             dialog.close()
             batch.close()
+
+    def test_async_scan_blocks_double_click_reentrancy_and_settings_theme_persistence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ws = root / "BigMod"
+            for idx in range(25):
+                d = ws / f"Item_{idx:02d}"
+                d.mkdir(parents=True)
+                (d / "English.dat").write_text(f"Name Item {idx}\n", encoding="utf-8")
+
+            settings = QSettings(str(root / "prefs.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            batch = win.workshop_page
+            batch.workshop_path.setText(str(ws))
+
+            # Trigger scan and immediately attempt duplicate click -> must stay locked & single-run
+            batch.scan()
+            self.assertTrue(batch._runner.is_running)
+            self.assertFalse(batch.scan_btn.isEnabled())
+            batch.scan()  # ignored while running
+            self.assertTrue(batch.wait_for_scan())
+            self.assertTrue(batch.scan_btn.isEnabled())
+            self.assertEqual(batch.table.rowCount(), 25)
+            self.assertFalse(batch.progress_bar.isHidden())
+
+            # Settings page: switch to dark mode + emerald accent + 14px font -> persists & updates active theme
+            sp: SettingsPage = win.settings_page
+            sp.dark_radio.setChecked(True)
+            sp.set_accent_color("#059669")
+            sp.font_size_combo.setCurrentIndex(sp.font_size_combo.findData(14))
+            self.assertEqual(get_active_theme(), ThemeConfig(mode="dark", accent="#059669", font_size=14))
+            self.assertEqual(load_theme_config(settings), ThemeConfig(mode="dark", accent="#059669", font_size=14))
+
+            # Reset appearance back to clean light default
+            sp.reset_appearance()
+            self.assertEqual(get_active_theme(), ThemeConfig(mode="light", accent="#2563eb", font_size=13))
+
+            # Preview settings multi-select toggles (both -> 3D only -> 2D only -> none)
+            sp.preview_3d_check.setChecked(True)
+            sp.preview_icons_check.setChecked(True)
+            self.assertFalse(win.manual_page.right_card.isHidden())
+            self.assertFalse(win.manual_page.preview_switch_bar.isHidden())
+
+            sp.preview_icons_check.setChecked(False)
+            self.assertFalse(win.manual_page.right_card.isHidden())
+            self.assertTrue(win.manual_page.preview_switch_bar.isHidden())
+            self.assertEqual(win.manual_page.preview_stack.currentIndex(), 0)
+
+            sp.preview_3d_check.setChecked(False)
+            sp.preview_icons_check.setChecked(True)
+            self.assertFalse(win.manual_page.right_card.isHidden())
+            self.assertEqual(win.manual_page.preview_stack.currentIndex(), 1)
+
+            sp.preview_icons_check.setChecked(False)
+            self.assertTrue(win.manual_page.right_card.isHidden())
+
+            win.close()
+
+    def test_map_radar_preview_popup_and_live_sync(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            map_dir = root / "RadarMap"
+            map_dir.mkdir()
+            (map_dir / "Level.dat").write_bytes(bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0]))  # Large 4096
+            (map_dir / "Level.hierarchy").write_text(
+                '"Available_Instance_ID" "3"\n"Items"\n[\n'
+                '\t{\n\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\n\t\t"Instance_ID" "10"\n'
+                '\t\t"Item"\n\t\t{\n\t\t\t"Position" { "X" "0" "Y" "20" "Z" "0" }\n'
+                '\t\t\t"LocationName" "Center Town"\n\t\t\t"IsVisibleOnMap" "true"\n\t\t}\n\t}\n'
+                ']\n',
+                encoding="utf-8",
+            )
+            img = QImage(256, 256, QImage.Format.Format_ARGB32)
+            img.fill(QColor("#4a7c59"))
+            img.save(str(map_dir / "Chart.png"))
+            img.fill(QColor("#2c4a35"))
+            img.save(str(map_dir / "Map.png"))
+
+            settings = QSettings(str(root / "radar.ini"), QSettings.Format.IniFormat)
+            page = MapLocationsPage(settings=settings)
+            page.map_path.setText(str(map_dir))
+            page.scan()
+            self.assertTrue(page.wait_for_scan())
+
+            page.open_radar_preview()
+            self.assertIsNotNone(page._preview_window)
+            self.assertTrue(page._preview_window.isVisible())
+            self.assertTrue(page._preview_window.gps_radio.isEnabled())
+            self.assertTrue(page._preview_window.chart_radio.isEnabled())
+
+            # Edit table cell -> radar popup updates live immediately
+            page.table.item(0, 3).setText("中心城镇")
+            self.assertEqual(page._preview_window.canvas._edits.get("hierarchy:10"), "中心城镇")
+
+            # Click node signal from radar selects row in table
+            page._preview_window.node_clicked.emit("hierarchy:10")
+            self.assertEqual(page.table.currentRow(), 0)
+
+            page._preview_window.close()
+            page.close()
 
 
 if __name__ == "__main__":
