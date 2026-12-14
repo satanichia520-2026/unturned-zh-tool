@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 3, 0, 0),
-    prodvers=(1, 3, 0, 0),
+    filevers=(1, 4, 0, 0),
+    prodvers=(1, 4, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,11 +17,11 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'unturned-zh-tool'),
             StringStruct('FileDescription', '未转变者汉化工具 (Unturned Workshop Localization Tool)'),
-            StringStruct('FileVersion', '1.3.0'),
+            StringStruct('FileVersion', '1.4.0'),
             StringStruct('InternalName', 'unturned-zh-tool'),
-            StringStruct('OriginalFilename', 'unturned-zh-tool-v1.3.0.exe'),
+            StringStruct('OriginalFilename', 'unturned-zh-tool-v1.4.0.exe'),
             StringStruct('ProductName', '未转变者汉化'),
-            StringStruct('ProductVersion', '1.3.0'),
+            StringStruct('ProductVersion', '1.4.0'),
           ]
         )
       ]

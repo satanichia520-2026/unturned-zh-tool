@@ -190,9 +190,10 @@ class WorkflowUiTests(unittest.TestCase):
 
             settings = QSettings(str(root / "win.ini"), QSettings.Format.IniFormat)
             win = MainWindow(settings=settings)
-            self.assertEqual(win.tabs.count(), 5)
+            self.assertEqual(win.tabs.count(), 6)
             self.assertEqual(win.tabs.tabText(3), "地图地名汉化")
-            self.assertEqual(win.tabs.tabText(4), "设置")
+            self.assertEqual(win.tabs.tabText(4), "资产浏览器")
+            self.assertEqual(win.tabs.tabText(5), "设置")
             win.show()
             win.resize(780, 540)
             self.app.processEvents()
@@ -420,6 +421,74 @@ class WorkflowUiTests(unittest.TestCase):
 
             page._preview_window.close()
             page.close()
+
+    def test_asset_browser_gallery_side_drawer_detail_sheet_and_jump_to_manual(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            mod = root / "MyMod" / "Bundles"
+            (mod / "Items" / "Supplies" / "Ingot").mkdir(parents=True)
+            (mod / "Items" / "Guns" / "Blaster").mkdir(parents=True)
+            (mod / "Items" / "Supplies" / "Ingot" / "Ingot.dat").write_text(
+                "Type Supply\nRarity Common\nID 7001\n", encoding="utf-8"
+            )
+            (mod / "Items" / "Supplies" / "Ingot" / "English.dat").write_text("Name Steel Ingot\n", encoding="utf-8")
+            (mod / "Items" / "Supplies" / "Ingot" / "Schinese.dat").write_text("Name 钢锭\n", encoding="utf-8")
+
+            (mod / "Items" / "Guns" / "Blaster" / "Blaster.dat").write_text(
+                "Type Gun\nRarity Rare\nID 7002\nRange 180\nPlayer_Damage 45\n"
+                "Blueprints 1\nBlueprint_0_Type Tool\nBlueprint_0_Supplies 1\n"
+                "Blueprint_0_Supply_0_ID 7001\nBlueprint_0_Supply_0_Amount 4\n",
+                encoding="utf-8",
+            )
+            (mod / "Items" / "Guns" / "Blaster" / "English.dat").write_text(
+                "Name Blaster\nDescription <color=rare>Laser</color> gun.\n", encoding="utf-8"
+            )
+            (mod / "Items" / "Guns" / "Blaster" / "Schinese.dat").write_text(
+                "Name 爆能枪\nDescription <color=rare>激光</color>步枪。\n", encoding="utf-8"
+            )
+
+            settings = QSettings(str(root / "ab.ini"), QSettings.Format.IniFormat)
+            settings.setValue("prefs/browser_merge_vanilla", False)
+            settings.setValue("paths/auto_detected_once", True)
+
+            win = MainWindow(settings=settings)
+            ab = win.asset_browser_page
+            win.tabs.setCurrentWidget(ab)
+            win.show()
+            self.app.processEvents()
+            ab.root_input.setText(str(mod))
+            ab.scan()
+            self.assertTrue(ab.wait_for_scan())
+            self.assertEqual(ab.model.rowCount(), 2)
+
+            # Filter drawer: filter to only items with blueprints -> only Blaster #7002
+            ab.open_filter_drawer()
+            self.assertTrue(ab.filter_drawer.isVisible())
+            ab.filter_drawer.only_bp_check.setChecked(True)
+            self.assertEqual(ab.model.rowCount(), 1)
+            self.assertEqual(ab.model.record_at(0).asset_id, 7002)
+
+            # Toggling preview in side drawer syncs back to SettingsPage
+            ab.filter_drawer.preview_3d_check.setChecked(False)
+            self.assertFalse(win.settings_page.preview_3d_check.isChecked())
+            ab.filter_drawer.slide_close()
+
+            # Click item -> slide up detail sheet, navigate to material #7001, then go back, then jump to ManualPage
+            ab._on_item_clicked(ab.model.index(0, 0))
+            self.assertTrue(ab.detail_sheet.isVisible())
+            self.assertEqual(ab.detail_sheet.title_label.text(), "爆能枪")
+
+            ab.detail_sheet._jump_to_item_ref(7001)
+            self.assertEqual(ab.detail_sheet.title_label.text(), "钢锭")
+            self.assertTrue(ab.detail_sheet.back_btn.isEnabled())
+            ab.detail_sheet._go_back()
+            self.assertEqual(ab.detail_sheet.title_label.text(), "爆能枪")
+
+            ab.detail_sheet._open_in_manual()
+            self.assertIs(win.tabs.currentWidget(), win.manual_page)
+            self.assertEqual(win.manual_page._active_source, mod / "Items" / "Guns" / "Blaster" / "English.dat")
+
+            win.close()
 
 
 if __name__ == "__main__":

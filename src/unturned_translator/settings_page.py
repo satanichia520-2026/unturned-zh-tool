@@ -176,17 +176,17 @@ class SettingsPage(QWidget):
         vbox.addWidget(self.toast_check)
         return card
 
-    # --- Section 2: Manual Editor Asset Preview (3D + 2D Icons multi-select) ---
+    # --- Section 2: Manual Editor & Asset Browser Preview (3D + 2D Icons multi-select) ---
     def _build_preview_card(self) -> QWidget:
         card = make_card()
         vbox = QVBoxLayout(card)
         vbox.setContentsMargins(16, 14, 16, 14)
         vbox.setSpacing(10)
 
-        title = QLabel("物品预览设置（人工汉化页）")
+        title = QLabel("物品预览与资产浏览器设置")
         title.setObjectName("sectionTitle")
         subtitle = QLabel(
-            "可同时勾选 3D 资产模型预览与本地 2D 图片预览（支持在人工汉化页随时切换查看），也可仅启用其中一项或全部关闭。"
+            "同时作用于「人工汉化」与「资产浏览器」详情页：可自由多选启用 3D 资产模型预览与本地 2D 图片预览，并配置资产浏览器默认选项。"
         )
         subtitle.setObjectName("mutedHint")
         subtitle.setWordWrap(True)
@@ -198,6 +198,24 @@ class SettingsPage(QWidget):
         self.preview_icons_check = QCheckBox("启用本地 2D 图片预览（按物品 ID 匹配 Icons 文件夹图片）")
         self.preview_icons_check.setChecked(_read_bool_setting(self._settings, "prefs/preview_icons", True))
         self.preview_icons_check.toggled.connect(self._on_preview_toggled)
+
+        self.merge_vanilla_check = QCheckBox("资产浏览器默认合并游戏本体原版资产（用于解析配方中的原版材料如布料/废铁）")
+        self.merge_vanilla_check.setChecked(_read_bool_setting(self._settings, "prefs/browser_merge_vanilla", True))
+        self.merge_vanilla_check.toggled.connect(self._on_browser_prefs_changed)
+
+        card_size_row = QHBoxLayout()
+        card_size_row.setSpacing(10)
+        self.browser_card_size_combo = QComboBox()
+        self.browser_card_size_combo.addItem("紧凑 (小卡)", "small")
+        self.browser_card_size_combo.addItem("标准 (中卡)", "medium")
+        self.browser_card_size_combo.addItem("宽敞 (大卡)", "large")
+        saved_sz = str(self._settings.value("prefs/browser_card_size", "medium"))
+        sz_idx = self.browser_card_size_combo.findData(saved_sz)
+        self.browser_card_size_combo.setCurrentIndex(sz_idx if sz_idx >= 0 else 1)
+        self.browser_card_size_combo.currentIndexChanged.connect(self._on_browser_prefs_changed)
+        card_size_row.addWidget(QLabel("图鉴默认卡片尺寸："))
+        card_size_row.addWidget(self.browser_card_size_combo)
+        card_size_row.addStretch(1)
 
         form = QFormLayout()
         form.setSpacing(8)
@@ -225,6 +243,8 @@ class SettingsPage(QWidget):
         vbox.addWidget(subtitle)
         vbox.addWidget(self.preview_3d_check)
         vbox.addWidget(self.preview_icons_check)
+        vbox.addWidget(self.merge_vanilla_check)
+        vbox.addLayout(card_size_row)
         vbox.addLayout(form)
         return card
 
@@ -542,6 +562,31 @@ class SettingsPage(QWidget):
         self._settings.setValue("prefs/preview_icons", self.preview_icons_check.isChecked())
         self._settings.sync()
         self.preview_settings_changed.emit()
+
+    def _on_browser_prefs_changed(self) -> None:
+        self._settings.setValue("prefs/browser_merge_vanilla", self.merge_vanilla_check.isChecked())
+        self._settings.setValue("prefs/browser_card_size", str(self.browser_card_size_combo.currentData() or "medium"))
+        self._settings.sync()
+        self.preview_settings_changed.emit()
+
+    def sync_external_preview_toggles(self, en_3d: bool, en_2d: bool) -> None:
+        self.preview_3d_check.blockSignals(True)
+        self.preview_icons_check.blockSignals(True)
+        self.preview_3d_check.setChecked(en_3d)
+        self.preview_icons_check.setChecked(en_2d)
+        self.preview_3d_check.blockSignals(False)
+        self.preview_icons_check.blockSignals(False)
+
+    def sync_external_browser_prefs(self) -> None:
+        self.merge_vanilla_check.blockSignals(True)
+        self.browser_card_size_combo.blockSignals(True)
+        self.merge_vanilla_check.setChecked(_read_bool_setting(self._settings, "prefs/browser_merge_vanilla", True))
+        sz = str(self._settings.value("prefs/browser_card_size", "medium"))
+        idx = self.browser_card_size_combo.findData(sz)
+        if idx >= 0:
+            self.browser_card_size_combo.setCurrentIndex(idx)
+        self.merge_vanilla_check.blockSignals(False)
+        self.browser_card_size_combo.blockSignals(False)
 
     def _on_icons_path_edited(self) -> None:
         text = self.icons_path_input.text().strip()

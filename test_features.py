@@ -5,6 +5,11 @@ import zipfile
 from pathlib import Path
 
 from unturned_translator.core import OperationCancelled
+from unturned_translator.core.assets import (
+    scan_asset_catalog,
+    structured_attributes,
+    unturned_richtext_to_html,
+)
 from unturned_translator.core.comparison import compare_files, compare_folders
 from unturned_translator.core.dat import read_dat
 from unturned_translator.core.excel import (
@@ -583,6 +588,110 @@ class CoreFeatureTests(unittest.TestCase):
             # Verify scan cancellation raises OperationCancelled promptly
             with self.assertRaises(OperationCancelled):
                 scan_workshop_entries(lib2, cancel_check=lambda: True)
+
+    def test_asset_catalog_vanilla_merge_crafting_tree_cycles_and_references(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            vanilla = root / "Unturned" / "Bundles"
+            mod = root / "ModPack" / "Bundles"
+
+            # Vanilla base material: Metal Scrap #67 and Blowtorch #76
+            (vanilla / "Items" / "Supplies" / "Metal_Scrap").mkdir(parents=True)
+            (vanilla / "Items" / "Supplies" / "Metal_Scrap" / "Metal_Scrap.dat").write_text(
+                "Type Supply\nRarity Common\nID 67\n", encoding="utf-8"
+            )
+            (vanilla / "Items" / "Supplies" / "Metal_Scrap" / "English.dat").write_text(
+                "Name Metal Scrap\n", encoding="utf-8"
+            )
+            (vanilla / "Items" / "Supplies" / "Metal_Scrap" / "Schinese.dat").write_text(
+                "Name 金属废料\n", encoding="utf-8"
+            )
+
+            # Mod intermediate alloy #5001 crafted from 3x Metal Scrap #67
+            (mod / "Items" / "Supplies" / "Alloy").mkdir(parents=True)
+            (mod / "Items" / "Supplies" / "Alloy" / "Alloy.dat").write_text(
+                "GUID 11111111111111111111111111111111\nType Supply\nRarity Uncommon\nID 5001\n"
+                "Blueprints 1\nBlueprint_0_Type Tool\nBlueprint_0_Supplies 1\n"
+                "Blueprint_0_Supply_0_ID 67\nBlueprint_0_Supply_0_Amount 3\n",
+                encoding="utf-8",
+            )
+            (mod / "Items" / "Supplies" / "Alloy" / "English.dat").write_text("Name Alloy Bar\n", encoding="utf-8")
+            (mod / "Items" / "Supplies" / "Alloy" / "Schinese.dat").write_text("Name 合金锭\n", encoding="utf-8")
+
+            # Mod gun #5002 crafted from 2x Alloy #5001
+            (mod / "Items" / "Guns" / "Railgun").mkdir(parents=True)
+            (mod / "Items" / "Guns" / "Railgun" / "Railgun.dat").write_text(
+                "GUID 22222222222222222222222222222222\nType Gun\nRarity Epic\nID 5002\n"
+                "Range 250\nPlayer_Damage 85\nSemi\nAuto\nMagazine 5001\n"
+                "Blueprints 1\nBlueprint_0_Type Tool\nBlueprint_0_Supplies 1\n"
+                "Blueprint_0_Supply_0_ID 5001\nBlueprint_0_Supply_0_Amount 2\n"
+                "Blueprint_0_Skill Craft\nBlueprint_0_Level 3\n",
+                encoding="utf-8",
+            )
+            (mod / "Items" / "Guns" / "Railgun" / "English.dat").write_text(
+                "Name Railgun\nDescription <color=epic>High</color><br>velocity.\n", encoding="utf-8"
+            )
+            (mod / "Items" / "Guns" / "Railgun" / "Schinese.dat").write_text(
+                "Name 磁轨步枪\nDescription <color=epic>高初速</color><br>武器。\n", encoding="utf-8"
+            )
+
+            # Mod Spawn table + Vendor referencing Railgun #5002
+            (mod / "Spawns" / "Military_Table").mkdir(parents=True)
+            (mod / "Spawns" / "Military_Table" / "Military_Table.dat").write_text(
+                "Type Spawn\nID 9001\nTables 1\nTable_0_Asset_ID 5002\nTable_0_Weight 10\n", encoding="utf-8"
+            )
+            (mod / "NPCs" / "Shop").mkdir(parents=True)
+            (mod / "NPCs" / "Shop" / "Shop.dat").write_text(
+                "Type Vendor\nID 9002\nSelling 1\nSelling_0_ID 5002\nSelling_0_Cost 500\n", encoding="utf-8"
+            )
+
+            # Cycle test: A #6001 <-> B #6002
+            for cid, other in ((6001, 6002), (6002, 6001)):
+                d = mod / "Items" / "Supplies" / f"Cyc_{cid}"
+                d.mkdir(parents=True)
+                (d / f"Cyc_{cid}.dat").write_text(
+                    f"Type Supply\nID {cid}\nBlueprints 1\nBlueprint_0_Type Tool\n"
+                    f"Blueprint_0_Supplies 1\nBlueprint_0_Supply_0_ID {other}\n",
+                    encoding="utf-8",
+                )
+
+            cat = scan_asset_catalog(mod, vanilla_root=root / "Unturned")
+            railgun = cat.resolve_item(5002)
+            scrap = cat.resolve_item(67)
+            self.assertIsNotNone(railgun)
+            self.assertIsNotNone(scrap)
+            self.assertEqual(scrap.origin, "vanilla")
+            self.assertEqual(scrap.display_name, "金属废料")
+
+            # Crafting tree expands 2 levels: Railgun -> 2x Alloy -> 6x Metal Scrap
+            tree = cat.build_crafting_tree(railgun.key)
+            self.assertEqual(len(tree.children), 1)
+            self.assertEqual(tree.children[0].amount, 2)
+            self.assertEqual(tree.children[0].children[0].amount, 6)
+            base_mats = cat.aggregate_base_materials(tree)
+            self.assertEqual(len(base_mats), 1)
+            self.assertEqual((base_mats[0][1], base_mats[0][3]), (67, 6))
+
+            # Reverse usage: Metal Scrap #67 is used in Alloy #5001
+            used_keys = [r.key for r, _bp in cat.used_in_blueprints[scrap.key]]
+            self.assertIn(cat.resolve_item(5001).key, used_keys)
+
+            # Reverse references: Spawn + Vendor point to Railgun #5002
+            ref_types = sorted(ref.source_type for ref in cat.references_to[railgun.key])
+            self.assertEqual(ref_types, ["NPC 商店", "刷新表"])
+
+            # Cycle protection does not hang
+            cyc_tree = cat.build_crafting_tree(cat.resolve_item(6001).key, max_depth=6)
+            self.assertTrue(any(ch.is_cycle for node in cyc_tree.children for ch in node.children))
+
+            # Structured attributes & rich-text HTML conversion
+            groups = dict(structured_attributes(railgun))
+            self.assertIn("战斗与伤害", groups)
+            self.assertIn("开火模式", groups)
+            html_desc = unturned_richtext_to_html("<color=epic>高初速</color><br><script>")
+            self.assertIn("#a855f7", html_desc)
+            self.assertIn("<br>", html_desc)
+            self.assertIn("&lt;script&gt;", html_desc)
 
 
 if __name__ == "__main__":
