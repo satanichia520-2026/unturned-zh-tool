@@ -74,3 +74,14 @@ python -m venv .venv
 ## 开源协议
 
 本项目基于 [GNU General Public License v3.0 (GPLv3)](LICENSE) 开源；界面基于 PySide6（LGPLv3 / GPLv3）构建。
+
+## Community
+
+欢迎反馈 Bug、提出功能建议或交流 Unturned 模组汉化经验：
+
+- **GitHub Issues**：[提交问题或建议](https://github.com/satanichia520-2026/unturned-zh-tool/issues)
+- **QQ**：`3010910786`（Setsuna，扫描下方二维码添加好友）
+
+<p>
+  <img src="docs/assets/qq-qr.jpg" alt="QQ 二维码（3010910786）" width="220" />
+</p>
