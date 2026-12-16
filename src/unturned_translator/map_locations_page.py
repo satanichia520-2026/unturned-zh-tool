@@ -204,8 +204,24 @@ class MapLocationsPage(QWidget):
         layout.addWidget(self.summary)
         layout.addWidget(table_card, 1)
 
-        QShortcut(QKeySequence("Ctrl+S"), self, activated=self.save_changes)
         self._update_controls()
+
+    def focus_search(self) -> None:
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+
+    def apply_shortcut_hints(self, bindings: dict[str, str]) -> None:
+        from .shortcuts import display_sequence
+
+        def _fmt(aid: str) -> str:
+            s = display_sequence(bindings.get(aid, ""))
+            return f" ({s})" if s else ""
+
+        self.save_btn.setText(f"保存修改{_fmt('global.save')}")
+        self.radar_preview_btn.setToolTip(
+            f"弹出独立地图窗口预览 GPS 卫星图 / 纸质地图及地名实时显示效果{_fmt('map.open_radar')}"
+        )
+        self.scan_btn.setToolTip(f"重新读取地图目录中的地名节点{_fmt('global.scan_refresh')}")
 
     def _auto_scan_enabled(self) -> bool:
         val = self._settings.value("prefs/auto_scan", True)

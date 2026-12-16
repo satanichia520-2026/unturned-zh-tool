@@ -490,6 +490,47 @@ class WorkflowUiTests(unittest.TestCase):
 
             win.close()
 
+    def test_customizable_shortcuts_settings_dispatch_and_persistence(self):
+        from unturned_translator.shortcuts import find_conflict, load_shortcuts
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = QSettings(str(root / "sc.ini"), QSettings.Format.IniFormat)
+            settings.setValue("paths/auto_detected_once", True)
+
+            win = MainWindow(settings=settings)
+            sp = win.settings_page
+
+            # Defaults loaded and reflected on button labels
+            self.assertEqual(sp.shortcuts()["global.save"], "Ctrl+S")
+            self.assertIn("Ctrl+S", win.manual_page.save_button.text())
+            self.assertIn("Ctrl+S", win.map_locations_page.save_btn.text())
+
+            # Rebind global.save -> Ctrl+Alt+S updates live labels & persists to QSettings
+            self.assertTrue(sp.set_shortcut("global.save", "Ctrl+Alt+S"))
+            self.assertIn("Ctrl+Alt+S", win.manual_page.save_button.text())
+            self.assertIn("Ctrl+Alt+S", win.map_locations_page.save_btn.text())
+            self.assertEqual(load_shortcuts(settings)["global.save"], "Ctrl+Alt+S")
+
+            # Conflict detection: overlapping scope conflicts, disjoint page scopes allowed
+            self.assertIsNotNone(find_conflict(sp.shortcuts(), "manual.save_next", "Ctrl+Alt+S"))
+            self.assertTrue(sp.set_shortcut("map.open_radar", "Ctrl+E"))
+            self.assertIsNone(find_conflict(sp.shortcuts(), "browser.toggle_filter", "Ctrl+E"))
+            self.assertTrue(sp.set_shortcut("browser.toggle_filter", "Ctrl+E"))
+
+            # Dispatching global tab switch & browser filter toggle works
+            self.assertTrue(win._execute_shortcut_action("global.tab_5"))
+            self.assertIs(win.tabs.currentWidget(), win.asset_browser_page)
+            self.assertTrue(win._execute_shortcut_action("browser.toggle_filter"))
+            self.assertTrue(win.asset_browser_page.filter_drawer._is_open)
+
+            # Reset all defaults restores Ctrl+S
+            sp.reset_shortcuts()
+            self.assertEqual(sp.shortcuts()["global.save"], "Ctrl+S")
+            self.assertIn("Ctrl+S", win.manual_page.save_button.text())
+
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -693,6 +693,92 @@ class CoreFeatureTests(unittest.TestCase):
             self.assertIn("<br>", html_desc)
             self.assertIn("&lt;script&gt;", html_desc)
 
+    def test_icon_category_classification_and_collision_safe_lookup(self):
+        from unturned_translator.core.icons import (
+            VANILLA_CATEGORY,
+            count_saved_icons,
+            detect_icon_category,
+            find_icon_for_asset,
+            icon_save_path,
+            index_icons_categorized,
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            game = root / "Steam" / "steamapps" / "common" / "Unturned"
+            ws = root / "Steam" / "steamapps" / "workshop" / "content" / "304930"
+            vanilla_item = game / "Bundles" / "Items" / "Guns" / "Eaglefire" / "English.dat"
+            ws_item = ws / "2483365750" / "Kuwait" / "Bundles" / "Items" / "Guns" / "Kuwait_Monarchist" / "English.dat"
+            local_item = root / "LocalMaps" / "Kuwait" / "Bundles" / "Items" / "Guns" / "Kuwait_Monarchist" / "English.dat"
+            for p in (vanilla_item, ws_item, local_item):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("Name Test\n", encoding="utf-8")
+
+            self.assertEqual(detect_icon_category(vanilla_item, game_root=game, workshop_root=ws), VANILLA_CATEGORY)
+            self.assertEqual(detect_icon_category(ws_item, game_root=game, workshop_root=ws), "2483365750")
+            # Even without workshop_root passed, standard steamapps/workshop/content/304930/<ID> is recognized
+            self.assertEqual(detect_icon_category(ws_item), "2483365750")
+            self.assertEqual(detect_icon_category(local_item, game_root=game, workshop_root=ws), "Kuwait")
+            self.assertEqual(detect_icon_category(local_item, origin="vanilla"), VANILLA_CATEGORY)
+
+            icons_root = root / "SavedIcons"
+            p_van = icon_save_path(icons_root, category=VANILLA_CATEGORY, asset_folder_name="Eaglefire", asset_id=5000)
+            p_mod = icon_save_path(icons_root, category="2483365750", asset_folder_name="Kuwait_Monarchist", asset_id=5000)
+            p_van.parent.mkdir(parents=True, exist_ok=True)
+            p_mod.parent.mkdir(parents=True, exist_ok=True)
+            p_van.write_bytes(b"PNG_VAN")
+            p_mod.write_bytes(b"PNG_MOD")
+
+            by_cat, flat = index_icons_categorized(icons_root)
+            self.assertEqual(
+                find_icon_for_asset(
+                    icons_root,
+                    category=VANILLA_CATEGORY,
+                    asset_folder_name="Eaglefire",
+                    asset_id=5000,
+                    by_cat=by_cat,
+                    flat=flat,
+                ),
+                p_van,
+            )
+            self.assertEqual(
+                find_icon_for_asset(
+                    icons_root,
+                    category="2483365750",
+                    asset_folder_name="Kuwait_Monarchist",
+                    asset_id=5000,
+                    by_cat=by_cat,
+                    flat=flat,
+                ),
+                p_mod,
+            )
+            self.assertEqual(count_saved_icons(icons_root), (2, 2))
+
+    def test_gun_default_attachment_assembly_on_kuwait_sample(self):
+        from unturned_translator.core.unity_assets import resolve_asset_preview
+
+        monarchist = (
+            Path(__file__).resolve().parent
+            / "样本"
+            / "Kuwait"
+            / "Bundles"
+            / "Items"
+            / "Guns"
+            / "Kuwait_Monarchist"
+            / "English.dat"
+        )
+        if not monarchist.is_file():
+            self.skipTest("Local Kuwait sample not present")
+        data = resolve_asset_preview(monarchist)
+        self.assertIsNotNone(data)
+        self.assertEqual(data.kind, "mesh")
+        self.assertEqual((data.size_x, data.size_y), (4, 2))
+        self.assertIsNotNone(data.icon_camera_mat)
+        self.assertIn("Sight #5002", data.assembled_attachments)
+        self.assertIn("Magazine #5001", data.assembled_attachments)
+        # Bare Monarchist gun is 296 tris; with Sight + Magazine attached it must be strictly larger
+        self.assertGreater(data.total_triangles, 296)
+
 
 if __name__ == "__main__":
     unittest.main()

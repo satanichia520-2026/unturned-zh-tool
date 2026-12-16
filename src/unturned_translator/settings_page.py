@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import QSettings, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -14,7 +14,9 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
+    QKeySequenceEdit,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -32,6 +34,17 @@ from .core.steam import (
     validate_game_path,
     validate_icons_path,
     validate_workshop_path,
+)
+from .shortcuts import (
+    SHORTCUT_GROUPS,
+    SHORTCUT_SPECS,
+    SPEC_BY_ID,
+    display_sequence,
+    find_conflict,
+    load_shortcuts,
+    normalize_sequence,
+    reset_all_shortcuts,
+    save_shortcut,
 )
 from .ui_style import (
     ACCENT_PRESETS,
@@ -61,6 +74,7 @@ class SettingsPage(QWidget):
     theme_changed = Signal()
     paths_changed = Signal()
     preview_settings_changed = Signal()
+    shortcuts_changed = Signal()
     notify_requested = Signal(str, str)  # (message, tone)
 
     def __init__(self, settings: QSettings | None = None) -> None:
@@ -68,6 +82,10 @@ class SettingsPage(QWidget):
         self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
         self._theme = load_theme_config(self._settings)
         self._swatch_buttons: dict[str, QPushButton] = {}
+        self._shortcut_bindings: dict[str, str] = load_shortcuts(self._settings)
+        self._shortcut_edits: dict[str, QKeySequenceEdit] = {}
+        self._shortcut_reset_btns: dict[str, QPushButton] = {}
+        self._updating_shortcuts = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -82,6 +100,7 @@ class SettingsPage(QWidget):
         layout.addWidget(self._build_appearance_card())
         layout.addWidget(self._build_preview_card())
         layout.addWidget(self._build_paths_card())
+        layout.addWidget(self._build_shortcuts_card())
         layout.addWidget(self._build_about_card())
         layout.addStretch(1)
 
@@ -191,11 +210,11 @@ class SettingsPage(QWidget):
         subtitle.setObjectName("mutedHint")
         subtitle.setWordWrap(True)
 
-        self.preview_3d_check = QCheckBox("启用 3D 资产模型预览（自动从 .masterbundle / .unity3d 解析 3D 模型与贴图）")
+        self.preview_3d_check = QCheckBox("启用 3D 资产模型预览（自动从 .masterbundle / .unity3d 解析 3D 模型并自动装配枪械默认配件）")
         self.preview_3d_check.setChecked(_read_bool_setting(self._settings, "prefs/preview_3d", True))
         self.preview_3d_check.toggled.connect(self._on_preview_toggled)
 
-        self.preview_icons_check = QCheckBox("启用本地 2D 图片预览（按物品 ID 匹配 Icons 文件夹图片）")
+        self.preview_icons_check = QCheckBox("启用 2D 图标预览与自动保存（离屏渲染透明底 2D 图标，按创意工坊 ID / 原版分类保存）")
         self.preview_icons_check.setChecked(_read_bool_setting(self._settings, "prefs/preview_icons", True))
         self.preview_icons_check.toggled.connect(self._on_preview_toggled)
 
@@ -220,14 +239,14 @@ class SettingsPage(QWidget):
         form = QFormLayout()
         form.setSpacing(8)
         self.icons_path_input = QLineEdit()
-        self.icons_path_input.setPlaceholderText(r"默认自动识别 Unturned\Extras\Icons 或程序同级 Icons 目录")
+        self.icons_path_input.setPlaceholderText(r"默认保存在程序同级 Icons 目录（自动按 创意工坊ID / 原版 分文件夹存放）")
         self.icons_path_input.textChanged.connect(self._on_icons_path_edited)
 
         icons_row = QHBoxLayout()
         icons_row.setContentsMargins(0, 0, 0, 0)
         icons_row.setSpacing(6)
         icons_row.addWidget(self.icons_path_input, 1)
-        icons_row.addWidget(make_button("浏览…", self._browse_icons_path))
+        icons_row.addWidget(make_button("选择保存目录…", self._browse_icons_path))
         icons_row.addWidget(make_button("打开", lambda: self._open_dir(self.icons_path_input.text()), variant="subtle"))
         icons_wrap = QWidget()
         icons_wrap.setLayout(icons_row)
@@ -236,7 +255,7 @@ class SettingsPage(QWidget):
         self.icons_status_label.setObjectName("mutedHint")
         self.icons_status_label.setWordWrap(True)
 
-        form.addRow("图片目录 (Icons)：", icons_wrap)
+        form.addRow("图标保存目录 (Icons)：", icons_wrap)
         form.addRow("", self.icons_status_label)
 
         vbox.addWidget(title)
@@ -317,7 +336,169 @@ class SettingsPage(QWidget):
         vbox.addLayout(actions)
         return card
 
-    # --- Section 3: About Tool ---
+    # --- Section 4: Customizable Keyboard Shortcuts ---
+    def _build_shortcuts_card(self) -> QWidget:
+        card = make_card()
+        vbox = QVBoxLayout(card)
+        vbox.setContentsMargins(16, 14, 16, 14)
+        vbox.setSpacing(10)
+
+        head_row = QHBoxLayout()
+        head_row.setSpacing(8)
+        title = QLabel("快捷键设置")
+        title.setObjectName("sectionTitle")
+        reset_all_btn = make_button(
+            "恢复全部默认",
+            self.reset_shortcuts,
+            variant="subtle",
+            tooltip="将全部快捷键恢复为出厂默认组合",
+        )
+        head_row.addWidget(title)
+        head_row.addStretch(1)
+        head_row.addWidget(reset_all_btn)
+
+        subtitle = QLabel(
+            "点击右侧按键框并按下组合键即可修改，修改后立即生效并自动保存；点击“清除”可禁用该快捷键。"
+        )
+        subtitle.setObjectName("mutedHint")
+        subtitle.setWordWrap(True)
+
+        vbox.addLayout(head_row)
+        vbox.addWidget(subtitle)
+
+        for group_key, group_title in SHORTCUT_GROUPS:
+            group_specs = [s for s in SHORTCUT_SPECS if s.group == group_key]
+            if not group_specs:
+                continue
+            g_lbl = QLabel(group_title)
+            g_lbl.setStyleSheet("font-weight: 700; margin-top: 6px;")
+            vbox.addWidget(g_lbl)
+
+            grid = QGridLayout()
+            grid.setContentsMargins(4, 2, 4, 4)
+            grid.setHorizontalSpacing(10)
+            grid.setVerticalSpacing(6)
+            grid.setColumnStretch(0, 2)
+            grid.setColumnStretch(1, 0)
+            grid.setColumnStretch(2, 0)
+            grid.setColumnStretch(3, 0)
+            grid.setColumnStretch(4, 3)
+
+            for row_idx, spec in enumerate(group_specs):
+                name_lbl = QLabel(spec.label)
+                name_lbl.setToolTip(spec.description)
+
+                edit = QKeySequenceEdit()
+                if hasattr(edit, "setMaximumSequenceLength"):
+                    edit.setMaximumSequenceLength(1)
+                edit.setFixedWidth(160)
+                edit.setToolTip(f"默认：{spec.default_key}｜点击后按下新的组合键")
+                current_seq = self._shortcut_bindings.get(spec.action_id, spec.default_key)
+                if current_seq:
+                    edit.setKeySequence(QKeySequence(current_seq))
+                edit.keySequenceChanged.connect(
+                    lambda seq, aid=spec.action_id: self._on_shortcut_edited(aid, seq)
+                )
+
+                clear_btn = make_button(
+                    "清除",
+                    lambda _c=False, aid=spec.action_id: self.set_shortcut(aid, ""),
+                    variant="subtle",
+                    tooltip="清空并禁用此快捷键",
+                )
+                clear_btn.setFixedWidth(54)
+
+                reset_btn = make_button(
+                    "默认",
+                    lambda _c=False, aid=spec.action_id: self.set_shortcut(aid, SPEC_BY_ID[aid].default_key),
+                    variant="subtle",
+                    tooltip=f"恢复默认快捷键：{spec.default_key}",
+                )
+                reset_btn.setFixedWidth(54)
+                reset_btn.setEnabled(normalize_sequence(current_seq) != normalize_sequence(spec.default_key))
+
+                desc_lbl = QLabel(spec.description)
+                desc_lbl.setObjectName("mutedHint")
+                desc_lbl.setWordWrap(True)
+
+                self._shortcut_edits[spec.action_id] = edit
+                self._shortcut_reset_btns[spec.action_id] = reset_btn
+
+                grid.addWidget(name_lbl, row_idx, 0)
+                grid.addWidget(edit, row_idx, 1)
+                grid.addWidget(clear_btn, row_idx, 2)
+                grid.addWidget(reset_btn, row_idx, 3)
+                grid.addWidget(desc_lbl, row_idx, 4)
+
+            vbox.addLayout(grid)
+
+        return card
+
+    def _sync_shortcut_widgets(self) -> None:
+        self._updating_shortcuts = True
+        try:
+            for spec in SHORTCUT_SPECS:
+                seq = self._shortcut_bindings.get(spec.action_id, "")
+                edit = self._shortcut_edits.get(spec.action_id)
+                if edit is not None:
+                    edit.blockSignals(True)
+                    edit.setKeySequence(QKeySequence(seq) if seq else QKeySequence())
+                    edit.blockSignals(False)
+                btn = self._shortcut_reset_btns.get(spec.action_id)
+                if btn is not None:
+                    btn.setEnabled(normalize_sequence(seq) != normalize_sequence(spec.default_key))
+        finally:
+            self._updating_shortcuts = False
+
+    def _on_shortcut_edited(self, action_id: str, seq: QKeySequence) -> None:
+        if self._updating_shortcuts:
+            return
+        self.set_shortcut(action_id, normalize_sequence(seq))
+
+    def set_shortcut(self, action_id: str, sequence: str, *, allow_override: bool = False) -> bool:
+        spec = SPEC_BY_ID.get(action_id)
+        if spec is None:
+            return False
+        norm = normalize_sequence(sequence)
+        if norm == self._shortcut_bindings.get(action_id, ""):
+            self._sync_shortcut_widgets()
+            return True
+
+        conflict = find_conflict(self._shortcut_bindings, action_id, norm) if norm else None
+        if conflict is not None and not allow_override:
+            ans = QMessageBox.question(
+                self,
+                "快捷键冲突",
+                f"快捷键 {display_sequence(norm)} 已被「{conflict.label}」占用。\n"
+                f"是否将其改绑为「{spec.label}」（并清空原绑定）？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                self._sync_shortcut_widgets()
+                return False
+            self._shortcut_bindings[conflict.action_id] = save_shortcut(self._settings, conflict.action_id, "")
+        elif conflict is not None and allow_override:
+            self._shortcut_bindings[conflict.action_id] = save_shortcut(self._settings, conflict.action_id, "")
+
+        self._shortcut_bindings[action_id] = save_shortcut(self._settings, action_id, norm)
+        self._sync_shortcut_widgets()
+        self.shortcuts_changed.emit()
+        if norm:
+            self.notify_requested.emit(f"快捷键「{spec.label}」已更新为 {display_sequence(norm)}", "info")
+        else:
+            self.notify_requested.emit(f"已清除快捷键「{spec.label}」", "info")
+        return True
+
+    def reset_shortcuts(self) -> None:
+        self._shortcut_bindings = reset_all_shortcuts(self._settings)
+        self._sync_shortcut_widgets()
+        self.shortcuts_changed.emit()
+        self.notify_requested.emit("已恢复全部默认快捷键", "success")
+
+    def shortcuts(self) -> dict[str, str]:
+        return dict(self._shortcut_bindings)
+
+    # --- Section 5: About Tool ---
     def _build_about_card(self) -> QWidget:
         card = make_card()
         vbox = QVBoxLayout(card)
@@ -483,18 +664,15 @@ class SettingsPage(QWidget):
             self.auto_detect_paths(notify=False)
         else:
             if not saved_icons:
-                gp = Path(saved_game) if saved_game else None
-                detected_icons = detect_icons_path(gp, app_dir=self._app_base_dir())
-                if detected_icons is not None:
-                    self.icons_path_input.blockSignals(True)
-                    self.icons_path_input.setText(str(detected_icons))
-                    self.icons_path_input.blockSignals(False)
-                    self._settings.setValue("paths/icons_dir", str(detected_icons))
+                default_icons = self._app_base_dir() / "Icons"
+                self.icons_path_input.blockSignals(True)
+                self.icons_path_input.setText(str(default_icons))
+                self.icons_path_input.blockSignals(False)
+                self._settings.setValue("paths/icons_dir", str(default_icons))
             self._refresh_path_status()
 
     def auto_detect_paths(self, *, notify: bool = True) -> None:
         detected = detect_unturned_paths()
-        detected_icons = detect_icons_path(detected.game_path, app_dir=self._app_base_dir())
         self.game_path_input.blockSignals(True)
         self.workshop_path_input.blockSignals(True)
         self.icons_path_input.blockSignals(True)
@@ -502,8 +680,8 @@ class SettingsPage(QWidget):
             self.game_path_input.setText(str(detected.game_path))
         if detected.workshop_path is not None:
             self.workshop_path_input.setText(str(detected.workshop_path))
-        if detected_icons is not None:
-            self.icons_path_input.setText(str(detected_icons))
+        if not self.icons_path_input.text().strip():
+            self.icons_path_input.setText(str(self._app_base_dir() / "Icons"))
         self.game_path_input.blockSignals(False)
         self.workshop_path_input.blockSignals(False)
         self.icons_path_input.blockSignals(False)
@@ -516,8 +694,6 @@ class SettingsPage(QWidget):
                 found_parts.append("游戏本体")
             if detected.workshop_path:
                 found_parts.append("创意工坊")
-            if detected_icons:
-                found_parts.append("Icons 图片目录")
             if found_parts:
                 self.notify_requested.emit(f"已自动识别 {'、'.join(found_parts)}路径", "success")
             else:
@@ -527,10 +703,6 @@ class SettingsPage(QWidget):
         selected = QFileDialog.getExistingDirectory(self, "选择 Unturned 游戏本体目录", self.game_path_input.text())
         if selected:
             self.game_path_input.setText(selected)
-            if not self.icons_path_input.text().strip():
-                found_icons = detect_icons_path(Path(selected), app_dir=self._app_base_dir())
-                if found_icons is not None:
-                    self.icons_path_input.setText(str(found_icons))
 
     def _browse_workshop_path(self) -> None:
         selected = QFileDialog.getExistingDirectory(
@@ -540,8 +712,12 @@ class SettingsPage(QWidget):
             self.workshop_path_input.setText(selected)
 
     def _browse_icons_path(self) -> None:
-        start_dir = self.icons_path_input.text().strip() or self.game_path_input.text().strip()
-        selected = QFileDialog.getExistingDirectory(self, "选择 Icons 图片目录", start_dir)
+        start_dir = self.icons_path_input.text().strip() or str(self._app_base_dir())
+        selected = QFileDialog.getExistingDirectory(
+            self,
+            "选择 2D 图标保存目录（将按创意工坊 ID / 原版自动分类）",
+            start_dir,
+        )
         if selected:
             self.icons_path_input.setText(selected)
 

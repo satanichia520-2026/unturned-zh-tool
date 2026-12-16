@@ -1296,6 +1296,20 @@ class WorkshopPage(QWidget):
         self._rebuild_folder_tree()
         self._apply_filters()
 
+    def focus_search(self) -> None:
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+
+    def apply_shortcut_hints(self, bindings: dict[str, str]) -> None:
+        from .shortcuts import display_sequence
+
+        def _fmt(aid: str) -> str:
+            s = display_sequence(bindings.get(aid, ""))
+            return f" ({s})" if s else ""
+
+        self.open_manual_btn.setToolTip(f"打开勾选或当前选中的条目进入人工汉化{_fmt('pages.open_manual')}")
+        self.scan_btn.setToolTip(f"重新扫描当前父文件夹{_fmt('global.scan_refresh')}")
+
     def closeEvent(self, event) -> None:
         self._runner.stop_and_wait(2000)
         super().closeEvent(event)

@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from .dat import read_dat
 
@@ -41,21 +42,48 @@ class AssetPreviewData:
     submeshes: tuple[SubMeshData, ...] = ()
     image_rgba: bytes | None = None
     image_size: tuple[int, int] = (0, 0)
+    # Extra metadata for offline 2D orthographic Icon rendering & attachment info
+    raw_submeshes: tuple[SubMeshData, ...] = ()
+    icon_camera_mat: tuple[tuple[float, ...], ...] | None = None
+    size_x: int = 1
+    size_y: int = 1
+    size_z: float = 0.0
+    assembled_attachments: tuple[str, ...] = ()
 
     @property
     def total_triangles(self) -> int:
         return sum(s.triangle_count for s in self.submeshes)
 
 
-# --- Small thread-safe LRU cache for loaded UnityPy environments ---
+# --- Small thread-safe LRU cache for loaded UnityPy environments & attachment indices ---
 _CACHE_LOCK = threading.Lock()
 _BUNDLE_CACHE: OrderedDict[Path, tuple[Any, dict[str, Any]]] = OrderedDict()
 _MAX_CACHED_BUNDLES = 3
+_ATTACH_INDEX_CACHE: OrderedDict[Path, tuple[dict[tuple[str, int], Path], dict[int, Path], dict[str, Path]]] = OrderedDict()
+_MAX_ATTACH_INDICES = 6
+
+_ATTACHMENT_SLOTS = ("sight", "magazine", "barrel", "grip", "tactical")
+_SLOT_SUBDIRS: dict[str, tuple[str, ...]] = {
+    "sight": ("Sights", "Optics"),
+    "magazine": ("Magazines",),
+    "barrel": ("Barrels",),
+    "grip": ("Grips",),
+    "tactical": ("Tacticals",),
+}
+_TYPE_TO_SLOT: dict[str, str] = {
+    "sight": "sight",
+    "optic": "sight",
+    "magazine": "magazine",
+    "barrel": "barrel",
+    "grip": "grip",
+    "tactical": "tactical",
+}
 
 
 def clear_bundle_cache() -> None:
     with _CACHE_LOCK:
         _BUNDLE_CACHE.clear()
+        _ATTACH_INDEX_CACHE.clear()
 
 
 def _load_bundle_indexed(bundle_path: Path) -> tuple[Any, dict[str, Any]]:
@@ -392,9 +420,17 @@ def _parse_obj_mesh_groups(
     return submeshes
 
 
-def _extract_prefab_submeshes(go_pptr: Any) -> list[SubMeshData]:
+def _extract_prefab_raw_and_hooks(
+    go_pptr: Any,
+    root_mat: Mat4 | None = None,
+    *,
+    ignore_root_transform: bool = False,
+) -> tuple[list[SubMeshData], dict[str, Mat4]]:
+    """Extract un-normalized Unity-space submeshes and named child hook transforms (Icon, Sight, Magazine, etc.)."""
     collected: list[SubMeshData] = []
+    hooks: dict[str, Mat4] = {}
     visited: set[int] = set()
+    hook_names = {"icon", "sight", "magazine", "barrel", "grip", "tactical"}
 
     def _walk(obj_ref: Any, parent_mat: Mat4, depth: int) -> None:
         if depth > 12:
@@ -429,7 +465,7 @@ def _extract_prefab_submeshes(go_pptr: Any) -> list[SubMeshData]:
         smr = next((x for x in resolved_comps if type(x).__name__ == "SkinnedMeshRenderer"), None)
 
         local_mat = _mat4_identity()
-        if tr is not None:
+        if tr is not None and not (depth == 0 and ignore_root_transform):
             lp = getattr(tr, "m_LocalPosition", None)
             lr = getattr(tr, "m_LocalRotation", None)
             ls = getattr(tr, "m_LocalScale", None)
@@ -438,6 +474,9 @@ def _extract_prefab_submeshes(go_pptr: Any) -> list[SubMeshData]:
             scl = (float(ls.x), float(ls.y), float(ls.z)) if ls else (1.0, 1.0, 1.0)
             local_mat = _mat4_trs(pos, rot, scl)
         world_mat = _mat4_mul(parent_mat, local_mat)
+
+        if depth > 0 and go_name.lower() in hook_names:
+            hooks.setdefault(go_name.lower(), world_mat)
 
         mesh_pptr = None
         renderer = None
@@ -477,8 +516,260 @@ def _extract_prefab_submeshes(go_pptr: Any) -> list[SubMeshData]:
                     continue
                 _walk(ch_go, world_mat, depth + 1)
 
-    _walk(go_pptr, _mat4_identity(), 0)
-    return _normalize_submeshes(collected)
+    _walk(go_pptr, root_mat or _mat4_identity(), 0)
+    return collected, hooks
+
+
+def _extract_prefab_submeshes(go_pptr: Any) -> list[SubMeshData]:
+    raw, _hooks = _extract_prefab_raw_and_hooks(go_pptr)
+    return _normalize_submeshes(raw)
+
+
+def _index_attachments_under_bundles(bundles_dir: Path) -> tuple[dict[tuple[str, int], Path], dict[int, Path], dict[str, Path]]:
+    """Lazily build and cache an attachment folder index (Sight/Magazine/Barrel/Grip/Tactical) under a Bundles dir."""
+    resolved = bundles_dir.resolve()
+    with _CACHE_LOCK:
+        cached = _ATTACH_INDEX_CACHE.get(resolved)
+        if cached is not None:
+            _ATTACH_INDEX_CACHE.move_to_end(resolved)
+            return cached
+
+    by_slot_id: dict[tuple[str, int], Path] = {}
+    by_id: dict[int, Path] = {}
+    by_guid: dict[str, Path] = {}
+
+    items_dir = resolved / "Items"
+    scan_roots: list[Path] = []
+    if items_dir.is_dir():
+        for subnames in _SLOT_SUBDIRS.values():
+            for sub in subnames:
+                cand = items_dir / sub
+                if cand.is_dir():
+                    scan_roots.append(cand)
+        if not scan_roots:
+            scan_roots.append(items_dir)
+    elif resolved.is_dir():
+        scan_roots.append(resolved)
+
+    stack = list(scan_roots)
+    visited_dirs: set[Path] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in visited_dirs:
+            continue
+        visited_dirs.add(cur)
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            continue
+        dat_files: list[Path] = []
+        for entry in entries:
+            if entry.is_dir():
+                if entry.name.lower() not in {".git", "__pycache__"}:
+                    stack.append(Path(entry.path))
+            elif entry.is_file() and entry.name.lower().endswith(".dat"):
+                lname = entry.name.lower()
+                if lname not in {"english.dat", "schinese.dat", "masterbundle.dat"}:
+                    dat_files.append(Path(entry.path))
+        if not dat_files:
+            continue
+        # Prefer folder-named .dat or Asset.dat
+        dat_files.sort(key=lambda p: (0 if p.stem.lower() == cur.name.lower() else (1 if p.name.lower() == "asset.dat" else 2)))
+        try:
+            doc = read_dat(dat_files[0])
+            kv = {e.key.casefold(): e.value.strip() for e in doc.entries}
+        except (OSError, ValueError):
+            continue
+        slot = _TYPE_TO_SLOT.get(kv.get("type", "").lower())
+        if not slot:
+            continue
+        guid = kv.get("guid", "").strip().lower()
+        if guid:
+            by_guid.setdefault(guid, cur)
+        raw_id = kv.get("id", "").strip()
+        if raw_id.isdigit():
+            iid = int(raw_id)
+            if iid > 0:
+                by_slot_id.setdefault((slot, iid), cur)
+                by_id.setdefault(iid, cur)
+
+    result = (by_slot_id, by_id, by_guid)
+    with _CACHE_LOCK:
+        _ATTACH_INDEX_CACHE[resolved] = result
+        _ATTACH_INDEX_CACHE.move_to_end(resolved)
+        while len(_ATTACH_INDEX_CACHE) > _MAX_ATTACH_INDICES:
+            _ATTACH_INDEX_CACHE.popitem(last=False)
+    return result
+
+
+def _find_attachment_folder(
+    slot: str,
+    ref_value: str,
+    *,
+    search_bundles_dirs: list[Path],
+    attachment_resolver: Callable[[str, str], Path | None] | None = None,
+) -> Path | None:
+    ref = ref_value.strip()
+    if not ref or ref == "0":
+        return None
+    if attachment_resolver is not None:
+        try:
+            found = attachment_resolver(slot, ref)
+            if found is not None and found.is_dir():
+                return found
+        except Exception:  # noqa: BLE001
+            pass
+
+    is_num = ref.isdigit()
+    iid = int(ref) if is_num else None
+    ref_low = ref.lower()
+    for bdir in search_bundles_dirs:
+        if not bdir.is_dir():
+            continue
+        by_slot_id, by_id, by_guid = _index_attachments_under_bundles(bdir)
+        if iid is not None:
+            hit = by_slot_id.get((slot, iid)) or by_id.get(iid)
+            if hit is not None:
+                return hit
+        else:
+            hit = by_guid.get(ref_low)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _extract_attachment_meshes(
+    att_folder: Path,
+    slot: str,
+    hook_mat: Mat4,
+    *,
+    game_root: Path | None = None,
+) -> list[SubMeshData]:
+    """Load an attachment's mount prefab (<slot>.prefab -> item.prefab) transformed by hook_mat."""
+    prefab_names = (f"{slot}.prefab", "item.prefab")
+    # 1. Legacy .unity3d in attachment folder
+    for u3d in sorted(
+        (p for p in att_folder.iterdir() if p.is_file() and p.suffix.lower() == ".unity3d"),
+        key=lambda p: p.name.lower(),
+    ):
+        try:
+            _env, lower_map = _load_bundle_indexed(u3d)
+            for fname in prefab_names:
+                for key, obj in lower_map.items():
+                    if (key.endswith("/" + fname) or key == fname) and obj.type.name == "GameObject":
+                        meshes, _ = _extract_prefab_raw_and_hooks(obj, hook_mat, ignore_root_transform=True)
+                        if meshes:
+                            return meshes
+        except Exception:  # noqa: BLE001
+            continue
+
+    # 2. MasterBundle walking upward from attachment folder
+    mb_info = _find_masterbundle_config(att_folder)
+    if mb_info is not None:
+        bundle_file, mb_dir, prefix = mb_info
+        try:
+            rel_dir = att_folder.resolve().relative_to(mb_dir.resolve()).as_posix()
+            full_prefix = f"{prefix}/{rel_dir}".strip("/").lower() if prefix else rel_dir.lower()
+            _env, lower_map = _load_bundle_indexed(bundle_file)
+            for fname in prefab_names:
+                obj = lower_map.get(f"{full_prefix}/{fname}")
+                if obj is not None and obj.type.name == "GameObject":
+                    meshes, _ = _extract_prefab_raw_and_hooks(obj, hook_mat, ignore_root_transform=True)
+                    if meshes:
+                        return meshes
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 3. Fallback to game core.masterbundle if Master_Bundle_Override set
+    if game_root is not None:
+        meta = _read_sibling_asset_meta(att_folder)
+        override_mb = meta.get("master_bundle_override", "")
+        if override_mb:
+            core_mb = Path(game_root) / "Bundles" / override_mb
+            if core_mb.is_file():
+                try:
+                    _env, lower_map = _load_bundle_indexed(core_mb)
+                    target_tail = f"/{att_folder.name.lower()}/"
+                    for fname in prefab_names:
+                        suffix = target_tail + fname
+                        for key, obj in lower_map.items():
+                            if key.endswith(suffix) and obj.type.name == "GameObject":
+                                meshes, _ = _extract_prefab_raw_and_hooks(obj, hook_mat, ignore_root_transform=True)
+                                if meshes:
+                                    return meshes
+                except Exception:  # noqa: BLE001
+                    pass
+    return []
+
+
+def _parse_int_meta(meta: dict[str, str], key: str, default: int = 1) -> int:
+    raw = meta.get(key, "").strip()
+    try:
+        v = int(float(raw))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_float_meta(meta: dict[str, str], key: str, default: float = 0.0) -> float:
+    raw = meta.get(key, "").strip()
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _build_mesh_preview(
+    raw_submeshes: list[SubMeshData],
+    hooks: dict[str, Mat4],
+    *,
+    asset_label: str,
+    bundle_name: str,
+    meta: dict[str, str],
+    search_bundles_dirs: list[Path],
+    game_root: Path | None = None,
+    attachment_resolver: Callable[[str, str], Path | None] | None = None,
+) -> AssetPreviewData | None:
+    if not raw_submeshes:
+        return None
+    assembled = list(raw_submeshes)
+    mounted_labels: list[str] = []
+
+    # Auto-mount default Gun attachments (Sight, Magazine, Barrel, Grip, Tactical) onto their hooks!
+    if meta.get("type", "").lower() == "gun":
+        for slot in _ATTACHMENT_SLOTS:
+            hook_mat = hooks.get(slot)
+            ref_val = meta.get(slot, "").strip()
+            if hook_mat is None or not ref_val or ref_val == "0":
+                continue
+            att_folder = _find_attachment_folder(
+                slot,
+                ref_val,
+                search_bundles_dirs=search_bundles_dirs,
+                attachment_resolver=attachment_resolver,
+            )
+            if att_folder is None:
+                continue
+            att_meshes = _extract_attachment_meshes(att_folder, slot, hook_mat, game_root=game_root)
+            if att_meshes:
+                assembled.extend(att_meshes)
+                mounted_labels.append(f"{slot.capitalize()} #{ref_val}" if ref_val.isdigit() else slot.capitalize())
+
+    icon_mat = hooks.get("icon")
+    icon_mat_tuple = tuple(tuple(row) for row in icon_mat) if icon_mat is not None else None
+    normalized = _normalize_submeshes(assembled)
+    return AssetPreviewData(
+        kind="mesh",
+        asset_label=asset_label,
+        bundle_name=bundle_name,
+        submeshes=tuple(normalized),
+        raw_submeshes=tuple(assembled),
+        icon_camera_mat=icon_mat_tuple,
+        size_x=_parse_int_meta(meta, "size_x", 1),
+        size_y=_parse_int_meta(meta, "size_y", 1),
+        size_z=_parse_float_meta(meta, "size_z", 0.0),
+        assembled_attachments=tuple(mounted_labels),
+    )
 
 
 def _normalize_submeshes(submeshes: list[SubMeshData]) -> list[SubMeshData]:
@@ -541,6 +832,11 @@ def _extract_from_container(
     lower_map: dict[str, Any],
     folder_prefix_lower: str,
     bundle_name: str,
+    *,
+    meta: dict[str, str],
+    search_bundles_dirs: list[Path],
+    game_root: Path | None = None,
+    attachment_resolver: Callable[[str, str], Path | None] | None = None,
 ) -> AssetPreviewData | None:
     """Locate the best prefab or 2D texture under folder_prefix_lower inside a loaded UnityFS container."""
     prefix = folder_prefix_lower.rstrip("/") + "/" if folder_prefix_lower else ""
@@ -550,14 +846,19 @@ def _extract_from_container(
         key = prefix + fname
         obj = lower_map.get(key)
         if obj is not None and obj.type.name == "GameObject":
-            submeshes = _extract_prefab_submeshes(obj)
-            if submeshes:
-                return AssetPreviewData(
-                    kind="mesh",
-                    asset_label=fname,
-                    bundle_name=bundle_name,
-                    submeshes=tuple(submeshes),
-                )
+            raw, hooks = _extract_prefab_raw_and_hooks(obj)
+            built = _build_mesh_preview(
+                raw,
+                hooks,
+                asset_label=fname,
+                bundle_name=bundle_name,
+                meta=meta,
+                search_bundles_dirs=search_bundles_dirs,
+                game_root=game_root,
+                attachment_resolver=attachment_resolver,
+            )
+            if built is not None:
+                return built
 
     # 2. Try priority textures (Shirts, Pants, etc.)
     for fname in _TEXTURE_PRIORITY:
@@ -593,32 +894,49 @@ def _extract_from_container(
                 "slots.prefab",
                 "clip.prefab",
             }:
-                submeshes = _extract_prefab_submeshes(obj)
-                if submeshes:
-                    return AssetPreviewData(
-                        kind="mesh",
-                        asset_label=leaf,
-                        bundle_name=bundle_name,
-                        submeshes=tuple(submeshes),
-                    )
+                raw, hooks = _extract_prefab_raw_and_hooks(obj)
+                built = _build_mesh_preview(
+                    raw,
+                    hooks,
+                    asset_label=leaf,
+                    bundle_name=bundle_name,
+                    meta=meta,
+                    search_bundles_dirs=search_bundles_dirs,
+                    game_root=game_root,
+                    attachment_resolver=attachment_resolver,
+                )
+                if built is not None:
+                    return built
     return None
 
 
-def _extract_from_legacy_unity3d(bundle_path: Path) -> AssetPreviewData | None:
+def _extract_from_legacy_unity3d(
+    bundle_path: Path,
+    *,
+    meta: dict[str, str],
+    search_bundles_dirs: list[Path],
+    game_root: Path | None = None,
+    attachment_resolver: Callable[[str, str], Path | None] | None = None,
+) -> AssetPreviewData | None:
     env, lower_map = _load_bundle_indexed(bundle_path)
     # Try container first
     for fname in _PREFAB_PRIORITY:
         for key, obj in lower_map.items():
             if key.endswith("/" + fname) or key == fname:
                 if obj.type.name == "GameObject":
-                    submeshes = _extract_prefab_submeshes(obj)
-                    if submeshes:
-                        return AssetPreviewData(
-                            kind="mesh",
-                            asset_label=fname,
-                            bundle_name=bundle_path.name,
-                            submeshes=tuple(submeshes),
-                        )
+                    raw, hooks = _extract_prefab_raw_and_hooks(obj)
+                    built = _build_mesh_preview(
+                        raw,
+                        hooks,
+                        asset_label=fname,
+                        bundle_name=bundle_path.name,
+                        meta=meta,
+                        search_bundles_dirs=search_bundles_dirs,
+                        game_root=game_root,
+                        attachment_resolver=attachment_resolver,
+                    )
+                    if built is not None:
+                        return built
     # Fallback: scan root GameObjects in env.objects
     for obj in env.objects:
         if obj.type.name == "GameObject":
@@ -627,14 +945,19 @@ def _extract_from_legacy_unity3d(bundle_path: Path) -> AssetPreviewData | None:
             except Exception:  # noqa: BLE001
                 continue
             if name.lower() in {"item", "vehicle", "object", "hat", "backpack", "mask", "vest", "glasses"}:
-                submeshes = _extract_prefab_submeshes(obj)
-                if submeshes:
-                    return AssetPreviewData(
-                        kind="mesh",
-                        asset_label=f"{name}.prefab",
-                        bundle_name=bundle_path.name,
-                        submeshes=tuple(submeshes),
-                    )
+                raw, hooks = _extract_prefab_raw_and_hooks(obj)
+                built = _build_mesh_preview(
+                    raw,
+                    hooks,
+                    asset_label=f"{name}.prefab",
+                    bundle_name=bundle_path.name,
+                    meta=meta,
+                    search_bundles_dirs=search_bundles_dirs,
+                    game_root=game_root,
+                    attachment_resolver=attachment_resolver,
+                )
+                if built is not None:
+                    return built
     return None
 
 
@@ -642,32 +965,56 @@ def resolve_asset_preview(
     english_dat: Path,
     *,
     game_root: Path | None = None,
+    attachment_resolver: Callable[[str, str], Path | None] | None = None,
 ) -> AssetPreviewData | None:
-    """Resolve and extract 3D mesh or 2D clothing texture for an Unturned English.dat folder."""
+    """Resolve and extract 3D mesh (with auto-mounted Gun attachments) or 2D clothing texture."""
     if UnityPy is None:
         return None
     folder = Path(english_dat).parent
     if not folder.is_dir():
         return None
 
-    # 1. Check sibling legacy .unity3d first (takes precedence in Unturned unless Exclude_From_Master_Bundle is false)
+    meta = _read_sibling_asset_meta(folder)
+    override_mb = meta.get("master_bundle_override", "")
+    mb_info = _find_masterbundle_config(folder)
+
+    search_bundles_dirs: list[Path] = []
+    if mb_info is not None:
+        search_bundles_dirs.append(mb_info[1])
+    else:
+        cur = folder.resolve()
+        for _ in range(8):
+            if cur.name.lower() == "bundles":
+                search_bundles_dirs.append(cur)
+                break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    if game_root is not None:
+        gb = Path(game_root) / "Bundles"
+        if gb.is_dir() and gb not in search_bundles_dirs:
+            search_bundles_dirs.append(gb)
+
+    # 1. Check sibling legacy .unity3d first
     legacy_candidates = sorted(
         (p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".unity3d"),
         key=lambda p: p.name.lower(),
     )
     for u3d in legacy_candidates:
         try:
-            res = _extract_from_legacy_unity3d(u3d)
+            res = _extract_from_legacy_unity3d(
+                u3d,
+                meta=meta,
+                search_bundles_dirs=search_bundles_dirs,
+                game_root=game_root,
+                attachment_resolver=attachment_resolver,
+            )
             if res is not None:
                 return res
         except Exception:  # noqa: BLE001
             continue
 
     # 2. Check MasterBundle.dat walking upward from folder
-    meta = _read_sibling_asset_meta(folder)
-    override_mb = meta.get("master_bundle_override", "")
-
-    mb_info = _find_masterbundle_config(folder)
     if mb_info is not None:
         bundle_file, mb_dir, prefix = mb_info
         try:
@@ -677,7 +1024,15 @@ def resolve_asset_preview(
         full_prefix = f"{prefix}/{rel_dir}".strip("/") if prefix else rel_dir
         try:
             _env, lower_map = _load_bundle_indexed(bundle_file)
-            res = _extract_from_container(lower_map, full_prefix.lower(), bundle_file.name)
+            res = _extract_from_container(
+                lower_map,
+                full_prefix.lower(),
+                bundle_file.name,
+                meta=meta,
+                search_bundles_dirs=search_bundles_dirs,
+                game_root=game_root,
+                attachment_resolver=attachment_resolver,
+            )
             if res is not None:
                 return res
         except Exception:  # noqa: BLE001
@@ -689,12 +1044,19 @@ def resolve_asset_preview(
         if core_mb.is_file():
             try:
                 _env, lower_map = _load_bundle_indexed(core_mb)
-                # Search by folder name suffix
                 target_tail = f"/{folder.name.lower()}/"
                 for key in lower_map:
                     if target_tail in key:
                         folder_prefix = key[: key.rfind("/")]
-                        res = _extract_from_container(lower_map, folder_prefix, core_mb.name)
+                        res = _extract_from_container(
+                            lower_map,
+                            folder_prefix,
+                            core_mb.name,
+                            meta=meta,
+                            search_bundles_dirs=search_bundles_dirs,
+                            game_root=game_root,
+                            attachment_resolver=attachment_resolver,
+                        )
                         if res is not None:
                             return res
                         break

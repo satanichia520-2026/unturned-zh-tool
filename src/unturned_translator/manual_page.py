@@ -33,11 +33,18 @@ from .async_worker import BackgroundTaskRunner, LoadingBanner
 from .core.comparison import FileDifference
 from .core.dat import read_dat
 from .core.export import preview_save, save_schinese
-from .core.icons import index_icons, item_id_for_localization
+from .core.icons import (
+    detect_icon_category,
+    find_icon_for_asset,
+    icon_save_path,
+    index_icons_categorized,
+    item_id_for_localization,
+)
 from .core.key_comparison import KeyChange, KeyDifference, compare_keys
-from .core.steam import detect_icons_path
+from .core.steam import default_icons_save_dir
 from .core.unity_assets import resolve_asset_preview
 from .core.workshop import scan_workshop_entries
+from .icon_renderer import get_shared_icon_renderer
 from .model_viewer import Model3DPreviewPanel
 from .ui_style import FlowLayout, make_button, make_card, theme_brush
 
@@ -84,6 +91,7 @@ class ImagePreview(QLabel):
 
 class ManualPage(QWidget):
     file_saved = Signal(Path)
+    icons_saved = Signal()
     notify_requested = Signal(str, str)
 
     def __init__(self, settings: QSettings | None = None) -> None:
@@ -102,6 +110,7 @@ class ManualPage(QWidget):
         self._loading_entry = False
         self._icon_cache_dir: str = ""
         self._icon_cache: dict[int, Path] = {}
+        self._icon_cache_by_cat: dict[tuple[str, int], Path] = {}
         self._preferred_preview_tab = "3d"  # "3d" | "2d"
 
         # Collapsible path card (Icons path moved to Settings page)
@@ -352,9 +361,40 @@ class ManualPage(QWidget):
         layout.addWidget(self.summary)
         layout.addWidget(self.main_splitter, 1)
 
-        self._save_shortcut = QShortcut(QKeySequence.StandardKey.Save, self)
-        self._save_shortcut.activated.connect(self.save_current)
         self.apply_preview_settings()
+
+    def step_entry(self, delta: int) -> None:
+        count = self.entries.rowCount()
+        if count <= 0:
+            return
+        cur = self.entries.currentRow()
+        nxt = max(0, min(count - 1, (0 if cur < 0 else cur) + delta))
+        if nxt != cur:
+            self.entries.selectRow(nxt)
+            self.translation_text.setFocus()
+
+    def save_and_next(self) -> None:
+        if self.save_current():
+            self._move_queue(1)
+
+    def toggle_preview_mode(self) -> None:
+        if self.btn_mode_3d.isVisible() and self.btn_mode_2d.isVisible():
+            self._switch_preview_tab("2d" if self._preferred_preview_tab == "3d" else "3d")
+
+    def apply_shortcut_hints(self, bindings: dict[str, str]) -> None:
+        from .shortcuts import display_sequence
+
+        def _fmt(aid: str) -> str:
+            s = display_sequence(bindings.get(aid, ""))
+            return f" ({s})" if s else ""
+
+        self.save_button.setText(f"保存 Schinese.dat{_fmt('global.save')}")
+        self.next_button.setText(f"保存并下一份{_fmt('manual.save_next')}")
+        self.prev_button.setToolTip(f"切换到上一份文件{_fmt('manual.prev_file')}")
+        self.reload_button.setToolTip(f"重新读取当前 English.dat 和 Schinese.dat{_fmt('global.scan_refresh')}")
+        toggle_hint = _fmt("manual.toggle_preview")
+        self.btn_mode_3d.setToolTip(f"显示从 .masterbundle / .unity3d 解析的 3D 模型{toggle_hint}")
+        self.btn_mode_2d.setToolTip(f"显示本地 Icons 目录中对应物品 ID 的 2D 图片{toggle_hint}")
 
     def _path_row(self, field: QLineEdit, browse) -> QWidget:
         widget = QWidget()
@@ -379,10 +419,8 @@ class ManualPage(QWidget):
         configured = str(self._settings.value("paths/icons_dir", "") or self._settings.value("manual/icons", "")).strip()
         if configured:
             return configured
-        game = str(self._settings.value("paths/unturned_game", "")).strip()
         base_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path.cwd()
-        detected = detect_icons_path(Path(game) if game else None, app_dir=base_dir)
-        return str(detected) if detected is not None else ""
+        return str(default_icons_save_dir(app_dir=base_dir))
 
     def _switch_preview_tab(self, tab: str) -> None:
         self._preferred_preview_tab = "2d" if tab == "2d" else "3d"
@@ -402,6 +440,7 @@ class ManualPage(QWidget):
         en_2d = self._read_bool_pref("prefs/preview_icons", True)
         self._icon_cache_dir = ""
         self._icon_cache = {}
+        self._icon_cache_by_cat = {}
 
         if not en_3d and not en_2d:
             self.right_card.setHidden(True)
@@ -635,36 +674,52 @@ class ManualPage(QWidget):
         item_id = item_id_for_localization(source)
         self.item_id_label.setText(f"物品 ID：{item_id}" if item_id is not None else "物品 ID：未关联")
 
-        # 1. 2D Icons preview (fast indexed lookup)
+        game_dir_text = str(self._settings.value("paths/unturned_game", "")).strip()
+        ws_dir_text = str(self._settings.value("paths/unturned_workshop", "")).strip()
+        game_root = Path(game_dir_text) if game_dir_text else None
+        ws_root = Path(ws_dir_text) if ws_dir_text else None
+        category = detect_icon_category(source, game_root=game_root, workshop_root=ws_root)
+
+        # 1. 2D Icons preview (check categorized save dir first, auto-render on miss)
         self.image.set_source_pixmap(QPixmap())
         self.image.setToolTip("")
-        if en_2d:
-            icons_dir = self._configured_icons_dir()
-            if icons_dir and item_id is not None:
-                if icons_dir != self._icon_cache_dir:
-                    try:
-                        self._icon_cache = index_icons(Path(icons_dir))
-                        self._icon_cache_dir = icons_dir
-                    except (OSError, ValueError):
-                        self._icon_cache = {}
-                        self._icon_cache_dir = ""
-                icon_path = self._icon_cache.get(item_id)
-                if icon_path and icon_path.is_file():
-                    pixmap = QPixmap(str(icon_path))
-                    if not pixmap.isNull():
-                        self.image.set_source_pixmap(pixmap)
-                        self.image.setToolTip(str(icon_path))
+        icons_dir = self._configured_icons_dir()
+        found_2d = False
+        if en_2d and icons_dir:
+            icons_root = Path(icons_dir)
+            if icons_dir != self._icon_cache_dir:
+                if icons_root.is_dir():
+                    self._icon_cache_by_cat, self._icon_cache = index_icons_categorized(icons_root)
+                else:
+                    self._icon_cache_by_cat, self._icon_cache = {}, {}
+                self._icon_cache_dir = icons_dir
+            icon_path = find_icon_for_asset(
+                icons_root,
+                category=category,
+                asset_folder_name=source.parent.name,
+                asset_id=item_id,
+                by_cat=self._icon_cache_by_cat,
+                flat=self._icon_cache,
+            )
+            if icon_path and icon_path.is_file():
+                pixmap = QPixmap(str(icon_path))
+                if not pixmap.isNull():
+                    self.image.set_source_pixmap(pixmap)
+                    self.image.setToolTip(f"{icon_path}\n分类：{category}")
+                    found_2d = True
 
-        # 2. 3D Asset preview (loaded asynchronously so UI never blocks)
+        # 2. 3D Asset preview (and automatic offline 2D icon rendering when 2D icon is missing)
         self._asset_request_seq += 1
         req_id = self._asset_request_seq
-        if not en_3d:
+        need_render_2d = en_2d and not found_2d and bool(icons_dir)
+        if not en_3d and not need_render_2d:
             self.model_viewer.show_message("已在设置中关闭 3D 资产预览")
             return
 
-        self.model_viewer.show_loading("正在加载 3D 资产…")
-        game_dir_text = str(self._settings.value("paths/unturned_game", "")).strip()
-        game_root = Path(game_dir_text) if game_dir_text else None
+        if en_3d:
+            self.model_viewer.show_loading("正在加载 3D 资产…")
+        else:
+            self.model_viewer.show_message("已在设置中关闭 3D 资产预览")
 
         def _launch() -> None:
             if req_id != self._asset_request_seq:
@@ -676,12 +731,30 @@ class ManualPage(QWidget):
             def _done(asset_data) -> None:
                 if req_id != self._asset_request_seq:
                     return
-                self.model_viewer.set_asset(asset_data)
+                if en_3d:
+                    self.model_viewer.set_asset(asset_data)
+                if need_render_2d and asset_data is not None and icons_dir:
+                    dest = icon_save_path(
+                        Path(icons_dir),
+                        category=category,
+                        asset_folder_name=source.parent.name,
+                        asset_id=item_id,
+                    )
+                    saved = get_shared_icon_renderer().render_and_save(asset_data, dest)
+                    if saved is not None and saved.is_file():
+                        pix = QPixmap(str(saved))
+                        if not pix.isNull():
+                            self.image.set_source_pixmap(pix)
+                            self.image.setToolTip(f"{saved}\n分类：{category}（离线自动生成）")
+                        if item_id is not None and item_id > 0:
+                            self._icon_cache_by_cat[(category, item_id)] = saved
+                        self.icons_saved.emit()
 
             def _fail(msg: str) -> None:
                 if req_id != self._asset_request_seq:
                     return
-                self.model_viewer.show_message(f"3D 资产加载失败：{msg}")
+                if en_3d:
+                    self.model_viewer.show_message(f"3D 资产加载失败：{msg}")
 
             if not self._asset_runner.start(_work, on_finished=_done, on_failed=_fail):
                 # Previous extraction is still finishing (e.g. first MasterBundle load); retry shortly

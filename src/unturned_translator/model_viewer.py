@@ -378,9 +378,14 @@ class Model3DPreviewPanel(QWidget):
                 self.canvas.set_mesh_data(data, auto_rotate=self.auto_rotate_check.isChecked())
                 self.stack.setCurrentIndex(2)
                 tex_cnt = sum(1 for s in data.submeshes if s.texture_rgba)
-                tex_tag = f"含贴图" if tex_cnt else "纯色材质"
+                tex_tag = "含贴图" if tex_cnt else "纯色材质"
+                att_tag = (
+                    f" · 已自动装配 {', '.join(data.assembled_attachments)}"
+                    if data.assembled_attachments
+                    else ""
+                )
                 self.info_label.setText(
-                    f"{data.asset_label} · {data.total_triangles} 面 ({tex_tag})\n左键旋转 · 右键平移 · 滚轮缩放"
+                    f"{data.asset_label} · {data.total_triangles} 面 ({tex_tag}{att_tag})\n左键旋转 · 右键平移 · 滚轮缩放"
                 )
                 self._set_controls_visible(True)
             else:

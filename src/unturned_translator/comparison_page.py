@@ -651,6 +651,20 @@ class ComparisonPage(QWidget):
         if loaded and self.tabs is not None:
             self.tabs.setCurrentWidget(self.workshop_page)
 
+    def focus_search(self) -> None:
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+
+    def apply_shortcut_hints(self, bindings: dict[str, str]) -> None:
+        from .shortcuts import display_sequence
+
+        def _fmt(aid: str) -> str:
+            s = display_sequence(bindings.get(aid, ""))
+            return f" ({s})" if s else ""
+
+        self.send_manual_button.setToolTip(f"将勾选或当前选中的条目送入人工汉化{_fmt('pages.open_manual')}")
+        self.run_button.setToolTip(f"执行新旧版本对照{_fmt('global.scan_refresh')}")
+
     def closeEvent(self, event) -> None:
         self._runner.stop_and_wait(2000)
         super().closeEvent(event)

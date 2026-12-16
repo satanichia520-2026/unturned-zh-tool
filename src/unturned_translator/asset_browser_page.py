@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict
 from pathlib import Path
+import queue
 import sys
 
 from PySide6.QtCore import (
@@ -55,8 +56,15 @@ from .core.assets import (
     AssetRecord,
     scan_asset_catalog,
 )
-from .core.icons import index_icons
-from .core.steam import detect_icons_path
+from .core.icons import (
+    detect_icon_category,
+    find_icon_for_asset,
+    icon_save_path,
+    index_icons_categorized,
+)
+from .core.steam import default_icons_save_dir
+from .core.unity_assets import resolve_asset_preview
+from .icon_renderer import get_shared_icon_renderer
 from .ui_style import get_active_palette, get_active_theme, make_button, make_card
 
 
@@ -138,24 +146,32 @@ class _AssetCardDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self._card_size = _CARD_DIMENSIONS["medium"]
         self._icon_lookup: dict[int, Path] = {}
-        self._pix_cache: OrderedDict[tuple[int, int], QPixmap] = OrderedDict()
+        self._record_icons: dict[str, Path] = {}
+        self._pix_cache: OrderedDict[tuple[str, int, int], QPixmap] = OrderedDict()
         self._max_cache = 450
 
     def set_card_size_code(self, code: str) -> None:
         self._card_size = _CARD_DIMENSIONS.get(code, _CARD_DIMENSIONS["medium"])
         self._pix_cache.clear()
 
-    def set_icon_lookup(self, lookup: dict[int, Path]) -> None:
+    def set_icon_lookup(self, lookup: dict[int, Path], record_icons: dict[str, Path] | None = None) -> None:
         self._icon_lookup = lookup
+        self._record_icons = record_icons if record_icons is not None else {}
         self._pix_cache.clear()
 
-    def _get_thumbnail(self, asset_id: int | None, box_h: int) -> QPixmap | None:
-        if asset_id is None:
-            return None
-        path = self._icon_lookup.get(asset_id)
+    def update_record_icon(self, record_key: str, path: Path) -> None:
+        self._record_icons[record_key] = path
+        stale = [k for k in self._pix_cache if k[0] == record_key]
+        for k in stale:
+            self._pix_cache.pop(k, None)
+
+    def _get_thumbnail(self, rec: AssetRecord, box_w: int, box_h: int) -> QPixmap | None:
+        path = self._record_icons.get(rec.key)
+        if path is None and rec.asset_id is not None:
+            path = self._icon_lookup.get(rec.asset_id)
         if path is None:
             return None
-        cache_key = (asset_id, box_h)
+        cache_key = (rec.key, box_w, box_h)
         cached = self._pix_cache.get(cache_key)
         if cached is not None:
             self._pix_cache.move_to_end(cache_key)
@@ -164,7 +180,7 @@ class _AssetCardDelegate(QStyledItemDelegate):
         pix = QPixmap(str(path)) if path.is_file() else QPixmap()
         if not pix.isNull():
             pix = pix.scaled(
-                box_h,
+                box_w,
                 box_h,
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
@@ -215,7 +231,7 @@ class _AssetCardDelegate(QStyledItemDelegate):
         painter.setBrush(thumb_bg)
         painter.drawRoundedRect(thumb_rect, 6, 6)
 
-        pix = self._get_thumbnail(rec.asset_id, max(32, thumb_h - 10))
+        pix = self._get_thumbnail(rec, max(32, thumb_rect.width() - 10), max(32, thumb_h - 10))
         if pix is not None:
             px = thumb_rect.left() + (thumb_rect.width() - pix.width()) // 2
             py = thumb_rect.top() + (thumb_rect.height() - pix.height()) // 2
@@ -514,14 +530,23 @@ class AssetBrowserPage(QWidget):
     open_in_manual_requested = Signal(Path)
     preview_toggles_synced = Signal(bool, bool)
     browser_prefs_synced = Signal()
+    icons_saved = Signal()
     notify_requested = Signal(str, str)
 
     def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
         self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
         self._runner = BackgroundTaskRunner(self)
+        self._icon_gen_runner = BackgroundTaskRunner(self)
+        self._icon_gen_queue: queue.Queue[tuple[AssetRecord, Path, str, object]] = queue.Queue()
+        self._icon_gen_timer = QTimer(self)
+        self._icon_gen_timer.setInterval(15)
+        self._icon_gen_timer.timeout.connect(self._drain_icon_gen_queue)
+        self._icon_gen_saved_count = 0
         self._catalog: AssetCatalog | None = None
         self._icon_lookup: dict[int, Path] = {}
+        self._icon_by_cat: dict[tuple[str, int], Path] = {}
+        self._record_icons: dict[str, Path] = {}
         self._selected_category: tuple[str, str] = ("all", "all")
 
         # --- Minimalist Top Bar ---
@@ -565,6 +590,13 @@ class AssetBrowserPage(QWidget):
 
         self.view_grid_btn = make_button("网格图鉴", lambda: self._set_view_mode("grid"), variant="primary")
         self.view_list_btn = make_button("列表", lambda: self._set_view_mode("list"), variant="subtle")
+        self.gen_icons_btn = make_button(
+            "生成 2D 图标",
+            self.generate_icons_for_visible,
+            variant="subtle",
+            tooltip="离线渲染当前列表资产的透明底 2D 图标，按创意工坊 ID / 原版分类保存到设置中的 Icons 目录",
+        )
+        self.gen_icons_btn.setEnabled(False)
         self.filter_drawer_btn = make_button(
             "⚙ 筛选与选项",
             self.open_filter_drawer,
@@ -577,6 +609,7 @@ class AssetBrowserPage(QWidget):
         row2.addWidget(self.search_input, 1)
         row2.addWidget(self.view_grid_btn)
         row2.addWidget(self.view_list_btn)
+        row2.addWidget(self.gen_icons_btn)
         row2.addWidget(self.filter_drawer_btn)
         row2.addWidget(self.count_pill)
 
@@ -585,7 +618,7 @@ class AssetBrowserPage(QWidget):
 
         # Async loading banner
         self.loading_banner = LoadingBanner(self)
-        self.loading_banner.cancel_requested.connect(self._runner.cancel)
+        self.loading_banner.cancel_requested.connect(self._cancel_active_task)
 
         # --- Main Spacious Canvas ---
         self.category_tree = QTreeWidget()
@@ -679,6 +712,7 @@ class AssetBrowserPage(QWidget):
 
         self.detail_sheet = AssetDetailSheet(self)
         self.detail_sheet.open_in_manual_requested.connect(self.open_in_manual_requested.emit)
+        self.detail_sheet.icon_generated.connect(self._on_single_icon_generated)
         self.detail_sheet.notify_requested.connect(self.notify_requested.emit)
 
         self.refresh_quick_sources()
@@ -689,21 +723,51 @@ class AssetBrowserPage(QWidget):
         configured = str(self._settings.value("paths/icons_dir", "") or self._settings.value("manual/icons", "")).strip()
         if configured:
             return configured
-        game = str(self._settings.value("paths/unturned_game", "")).strip()
         base_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path.cwd()
-        detected = detect_icons_path(Path(game) if game else None, app_dir=base_dir)
-        return str(detected) if detected is not None else ""
+        return str(default_icons_save_dir(app_dir=base_dir))
 
     def _reload_icon_index(self) -> None:
         icons_dir = self._configured_icons_dir()
-        if icons_dir and Path(icons_dir).is_dir():
-            try:
-                self._icon_lookup = index_icons(Path(icons_dir))
-            except (OSError, ValueError):
-                self._icon_lookup = {}
+        icons_root = Path(icons_dir) if icons_dir else None
+        if icons_root is not None and icons_root.is_dir():
+            self._icon_by_cat, self._icon_lookup = index_icons_categorized(icons_root)
         else:
-            self._icon_lookup = {}
-        self.card_delegate.set_icon_lookup(self._icon_lookup)
+            self._icon_by_cat, self._icon_lookup = {}, {}
+        self._rebuild_record_icon_map()
+
+    def _rebuild_record_icon_map(self) -> None:
+        self._record_icons = {}
+        icons_dir = self._configured_icons_dir()
+        icons_root = Path(icons_dir) if icons_dir else None
+        game_text = str(self._settings.value("paths/unturned_game", "")).strip()
+        ws_text = str(self._settings.value("paths/unturned_workshop", "")).strip()
+        game_root = Path(game_text) if game_text else None
+        ws_root = Path(ws_text) if ws_text else None
+        if self._catalog is not None and icons_root is not None:
+            for rec in self._catalog.records:
+                cat = detect_icon_category(
+                    rec.folder,
+                    game_root=game_root,
+                    workshop_root=ws_root,
+                    origin=rec.origin,
+                )
+                hit = find_icon_for_asset(
+                    icons_root,
+                    category=cat,
+                    asset_folder_name=rec.folder.name,
+                    asset_id=rec.asset_id,
+                    by_cat=self._icon_by_cat,
+                    flat=self._icon_lookup,
+                )
+                if hit is not None:
+                    self._record_icons[rec.key] = hit
+        self.card_delegate.set_icon_lookup(self._icon_lookup, self._record_icons)
+
+    def _on_single_icon_generated(self, record_key: str, saved_path: Path) -> None:
+        self._record_icons[record_key] = saved_path
+        self.card_delegate.update_record_icon(record_key, saved_path)
+        self.grid_view.viewport().update()
+        self.icons_saved.emit()
 
     def refresh_quick_sources(self) -> None:
         self.quick_combo.blockSignals(True)
@@ -744,11 +808,16 @@ class AssetBrowserPage(QWidget):
         self.card_delegate.set_card_size_code(code)
         self.grid_view.doItemsLayout()
         game_text = str(self._settings.value("paths/unturned_game", "")).strip()
+        ws_text = str(self._settings.value("paths/unturned_workshop", "")).strip()
+        icons_dir = self._configured_icons_dir()
         self.detail_sheet.configure_preview(
             enable_3d=_read_bool(self._settings, "prefs/preview_3d", True),
             enable_icons=_read_bool(self._settings, "prefs/preview_icons", True),
             icon_lookup=self._icon_lookup,
+            icon_by_cat=self._icon_by_cat,
+            icons_root=Path(icons_dir) if icons_dir else None,
             game_root=Path(game_text) if game_text else None,
+            workshop_root=Path(ws_text) if ws_text else None,
         )
         self.refresh_quick_sources()
 
@@ -772,11 +841,16 @@ class AssetBrowserPage(QWidget):
         self._settings.setValue("prefs/preview_icons", en_2d)
         self._settings.sync()
         game_text = str(self._settings.value("paths/unturned_game", "")).strip()
+        ws_text = str(self._settings.value("paths/unturned_workshop", "")).strip()
+        icons_dir = self._configured_icons_dir()
         self.detail_sheet.configure_preview(
             enable_3d=en_3d,
             enable_icons=en_2d,
             icon_lookup=self._icon_lookup,
+            icon_by_cat=self._icon_by_cat,
+            icons_root=Path(icons_dir) if icons_dir else None,
             game_root=Path(game_text) if game_text else None,
+            workshop_root=Path(ws_text) if ws_text else None,
         )
         self.preview_toggles_synced.emit(en_3d, en_2d)
 
@@ -800,12 +874,198 @@ class AssetBrowserPage(QWidget):
     def open_filter_drawer(self) -> None:
         self.filter_drawer.slide_open()
 
+    def toggle_filter_drawer(self) -> None:
+        if self.filter_drawer._is_open and not self.filter_drawer._closing:
+            self.filter_drawer.slide_close()
+        else:
+            self.filter_drawer.slide_open()
+
+    def focus_search(self) -> None:
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+
+    def toggle_detail_preview_mode(self) -> None:
+        ds = self.detail_sheet
+        if ds._is_open and ds.btn_3d.isVisible() and ds.btn_2d.isVisible():
+            ds._switch_preview("2d" if ds._preferred_preview_tab == "3d" else "3d")
+
+    def apply_shortcut_hints(self, bindings: dict[str, str]) -> None:
+        from .shortcuts import display_sequence
+
+        def _fmt(aid: str) -> str:
+            s = display_sequence(bindings.get(aid, ""))
+            return f" ({s})" if s else ""
+
+        self.filter_drawer_btn.setToolTip(
+            f"打开右侧筛选与浏览选项抽屉（稀有度、来源、卡片尺寸、3D/2D 开关）{_fmt('browser.toggle_filter')}"
+        )
+        self.gen_icons_btn.setToolTip(
+            f"离线渲染当前列表资产的透明底 2D 图标，按创意工坊 ID / 原版分类保存到设置中的 Icons 目录{_fmt('browser.generate_icons')}"
+        )
+        self.scan_btn.setToolTip(f"重新扫描建立资产索引{_fmt('global.scan_refresh')}")
+
+    def _cancel_active_task(self) -> None:
+        if self._runner.is_running:
+            self._runner.cancel()
+        if self._icon_gen_runner.is_running:
+            self._icon_gen_runner.cancel()
+
     def _set_busy(self, busy: bool) -> None:
         self.browse_btn.setEnabled(not busy)
         self.scan_btn.setEnabled(not busy)
         self.scan_btn.setText("扫描中…" if busy else "扫描索引")
+        self.gen_icons_btn.setEnabled(not busy and self._catalog is not None and self.model.rowCount() > 0)
         self.root_input.setEnabled(not busy)
         self.quick_combo.setEnabled(not busy)
+
+    def _drain_icon_gen_queue(self) -> None:
+        renderer = get_shared_icon_renderer()
+        processed = 0
+        while processed < 3:
+            try:
+                rec, dest, category, data = self._icon_gen_queue.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            saved = renderer.render_and_save(data, dest)
+            if saved is not None and saved.is_file():
+                self._icon_gen_saved_count += 1
+                self._record_icons[rec.key] = saved
+                if rec.asset_id is not None and rec.asset_id > 0:
+                    self._icon_by_cat[(category, rec.asset_id)] = saved
+                self.card_delegate.update_record_icon(rec.key, saved)
+        if processed > 0:
+            self.grid_view.viewport().update()
+
+    def generate_icons_for_visible(self) -> None:
+        if self._runner.is_running or self._icon_gen_runner.is_running or self._catalog is None:
+            return
+        records = list(self.model._records)
+        if not records:
+            QMessageBox.information(self, "暂无可生成资产", "当前筛选列表中没有资产。")
+            return
+        icons_dir = self._configured_icons_dir()
+        if not icons_dir:
+            QMessageBox.warning(self, "未配置保存目录", "请先在「设置」页配置图标保存目录 (Icons)。")
+            return
+        if not get_shared_icon_renderer().is_available():
+            QMessageBox.warning(self, "无法离屏渲染", "当前环境未启用 OpenGL，无法离线渲染 2D 图标。")
+            return
+
+        icons_root = Path(icons_dir)
+        game_text = str(self._settings.value("paths/unturned_game", "")).strip()
+        ws_text = str(self._settings.value("paths/unturned_workshop", "")).strip()
+        game_root = Path(game_text) if game_text else None
+        ws_root = Path(ws_text) if ws_text else None
+
+        # Only process visual asset groups (items, vehicles, objects, resources)
+        visual_groups = {"items", "vehicles", "objects", "resources"}
+        candidates = [r for r in records if r.group_code in visual_groups]
+        if not candidates:
+            QMessageBox.information(self, "无可渲染资产", "当前列表不包含物品/载具/场景物体等 3D 可渲染资产。")
+            return
+
+        pending: list[tuple[AssetRecord, Path, str]] = []
+        for rec in candidates:
+            cat = detect_icon_category(rec.folder, game_root=game_root, workshop_root=ws_root, origin=rec.origin)
+            dest = icon_save_path(icons_root, category=cat, asset_folder_name=rec.folder.name, asset_id=rec.asset_id)
+            if not dest.is_file():
+                pending.append((rec, dest, cat))
+
+        if not pending:
+            ans = QMessageBox.question(
+                self,
+                "图标已全部存在",
+                f"当前筛选出的 {len(candidates)} 项可渲染资产均已有对应 2D 图标。\n是否覆盖重新渲染？",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            pending = [
+                (
+                    rec,
+                    icon_save_path(
+                        icons_root,
+                        category=detect_icon_category(rec.folder, game_root=game_root, workshop_root=ws_root, origin=rec.origin),
+                        asset_folder_name=rec.folder.name,
+                        asset_id=rec.asset_id,
+                    ),
+                    detect_icon_category(rec.folder, game_root=game_root, workshop_root=ws_root, origin=rec.origin),
+                )
+                for rec in candidates
+            ]
+
+        cat_preview = sorted({c for _, _, c in pending})
+        cat_desc = "、".join(cat_preview[:3]) + (" 等" if len(cat_preview) > 3 else "")
+        catalog_ref = self._catalog
+
+        def _resolver(_slot: str, ref: str) -> Path | None:
+            hit = catalog_ref.resolve_item(int(ref), None) if ref.isdigit() else catalog_ref.resolve_item(None, ref)
+            return hit.folder if (hit is not None and hit.folder.is_dir()) else None
+
+        while not self._icon_gen_queue.empty():
+            try:
+                self._icon_gen_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        self._icon_gen_saved_count = 0
+        self._set_busy(True)
+        self.gen_icons_btn.setText("生成中…")
+        self.loading_banner.start(f"正在离线渲染 2D 图标（共 {len(pending)} 项 → {cat_desc}）…")
+        self._icon_gen_timer.start()
+
+        def _work(progress_cb, cancel_check):
+            total = len(pending)
+            extracted = 0
+            for idx, (rec, dest, cat) in enumerate(pending, start=1):
+                if cancel_check():
+                    from .core import OperationCancelled
+
+                    raise OperationCancelled()
+                anchor = rec.english_dat or rec.source_dat
+                data = resolve_asset_preview(anchor, game_root=game_root, attachment_resolver=_resolver)
+                if data is not None:
+                    self._icon_gen_queue.put((rec, dest, cat, data))
+                    extracted += 1
+                if idx == 1 or idx % 5 == 0 or idx == total:
+                    progress_cb(idx, total, f"正在解析并渲染 2D 图标：{idx} / {total}（{rec.display_name}）")
+            return extracted
+
+        def _finish_common(cancelled: bool = False) -> None:
+            # Flush any remaining items in queue on GUI thread
+            while not self._icon_gen_queue.empty():
+                self._drain_icon_gen_queue()
+            self._icon_gen_timer.stop()
+            self.loading_banner.finish()
+            self.gen_icons_btn.setText("生成 2D 图标")
+            self._set_busy(False)
+            self.grid_view.viewport().update()
+            self.icons_saved.emit()
+            if cancelled:
+                self.notify_requested.emit(
+                    f"已取消生成，已保存 {self._icon_gen_saved_count} 张 2D 图标至 {icons_root}",
+                    "warning",
+                )
+            else:
+                self.notify_requested.emit(
+                    f"2D 图标生成完成：共保存 {self._icon_gen_saved_count} 张（分类：{cat_desc}）",
+                    "success",
+                )
+
+        def _fail(msg: str) -> None:
+            self._icon_gen_timer.stop()
+            self.loading_banner.finish()
+            self.gen_icons_btn.setText("生成 2D 图标")
+            self._set_busy(False)
+            QMessageBox.warning(self, "生成 2D 图标失败", msg)
+
+        self._icon_gen_runner.start(
+            _work,
+            on_progress=self.loading_banner.update_progress,
+            on_finished=lambda _n: _finish_common(False),
+            on_failed=_fail,
+            on_cancelled=lambda: _finish_common(True),
+        )
 
     def _browse_root(self) -> None:
         if self._runner.is_running:
@@ -850,11 +1110,16 @@ class AssetBrowserPage(QWidget):
             self._catalog = catalog
             self._settings.setValue("asset_browser/root", str(root))
             self._reload_icon_index()
+            ws_text = str(self._settings.value("paths/unturned_workshop", "")).strip()
+            icons_dir = self._configured_icons_dir()
             self.detail_sheet.configure_preview(
                 enable_3d=_read_bool(self._settings, "prefs/preview_3d", True),
                 enable_icons=_read_bool(self._settings, "prefs/preview_icons", True),
                 icon_lookup=self._icon_lookup,
+                icon_by_cat=self._icon_by_cat,
+                icons_root=Path(icons_dir) if icons_dir else None,
                 game_root=Path(game_text) if game_text else None,
+                workshop_root=Path(ws_text) if ws_text else None,
             )
             self._rebuild_category_tree()
             self._apply_filters()
@@ -963,7 +1228,7 @@ class AssetBrowserPage(QWidget):
                 continue
             if only_bp and not rec.blueprints:
                 continue
-            if only_icon and (rec.asset_id is None or rec.asset_id not in self._icon_lookup):
+            if only_icon and (rec.key not in self._record_icons and (rec.asset_id is None or rec.asset_id not in self._icon_lookup)):
                 continue
             if only_zh and not rec.chinese_name:
                 continue
@@ -981,6 +1246,7 @@ class AssetBrowserPage(QWidget):
             filtered.append(rec)
 
         self.model.set_records(filtered)
+        self.gen_icons_btn.setEnabled(bool(filtered) and not self._runner.is_running and not self._icon_gen_runner.is_running)
         self.count_pill.setText(f"显示 {len(filtered)} / {len(self._catalog.records)} 项")
         if filtered:
             self.view_stack.setCurrentIndex(0 if self._active_view_mode == "grid" else 1)
@@ -1001,11 +1267,15 @@ class AssetBrowserPage(QWidget):
         self.detail_sheet.sync_geometry_to_parent()
 
     def closeEvent(self, event) -> None:
+        self._icon_gen_timer.stop()
+        self._icon_gen_runner.stop_and_wait(2000)
         self._runner.stop_and_wait(2000)
         self.detail_sheet.stop_workers()
         super().closeEvent(event)
 
     def persist_before_close(self) -> None:
+        self._icon_gen_timer.stop()
+        self._icon_gen_runner.stop_and_wait(2000)
         self._runner.stop_and_wait(2000)
         self.detail_sheet.stop_workers()
         self._settings.setValue("asset_browser/splitter", self.main_splitter.saveState())

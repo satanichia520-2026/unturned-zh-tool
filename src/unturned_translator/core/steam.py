@@ -185,28 +185,40 @@ def validate_workshop_path(path_text: str) -> PathValidation:
     return PathValidation(True, "目录存在（当前未检测到数字编号模组子目录）", 0)
 
 
+def default_icons_save_dir(*, app_dir: Path | None = None) -> Path:
+    """Return default Icons save directory (sibling 'Icons' folder next to the app)."""
+    base = Path(app_dir) if app_dir is not None else Path.cwd()
+    return base / "Icons"
+
+
 def detect_icons_path(game_path: Path | None = None, *, app_dir: Path | None = None) -> Path | None:
-    """Locate Unturned exported item Icons directory (game Extras/Icons, game Icons, or sibling Icons)."""
-    candidates: list[Path] = []
+    """Return preferred Icons save directory (sibling app Icons first, then existing Extras/Icons)."""
+    if app_dir is not None:
+        return Path(app_dir) / "Icons"
     if game_path is not None:
         gp = Path(game_path)
-        candidates.extend([gp / "Extras" / "Icons", gp / "Icons"])
-    if app_dir is not None:
-        candidates.append(Path(app_dir) / "Icons")
-    for candidate in candidates:
-        if candidate.is_dir():
-            return candidate
+        for candidate in (gp / "Extras" / "Icons", gp / "Icons"):
+            if candidate.is_dir():
+                return candidate
     return None
 
 
 def validate_icons_path(path_text: str) -> PathValidation:
     text = path_text.strip()
     if not text:
-        return PathValidation(False, "未配置（默认位于 Unturned\\Extras\\Icons 或程序同级 Icons 目录）")
+        return PathValidation(False, "未配置（默认保存在程序同级 Icons 目录，按创意工坊 ID / 原版自动分类）")
     path = Path(text)
     if not path.is_dir():
-        return PathValidation(False, "目录不存在")
-    png_count = sum(1 for p in path.iterdir() if p.is_file() and p.suffix.lower() == ".png")
+        return PathValidation(True, "目录尚未创建（生成 2D 图标时将自动创建，并按创意工坊 ID / 原版分类保存）", 0)
+    from .icons import count_saved_icons
+
+    png_count, cat_count = count_saved_icons(path)
     if png_count > 0:
-        return PathValidation(True, f"有效图片目录（检测到 {png_count} 张 PNG 物品图片）", png_count)
-    return PathValidation(True, "目录存在（当前未检测到 PNG 图片文件）", 0)
+        if cat_count > 0:
+            return PathValidation(
+                True,
+                f"有效图标保存目录（已保存 {png_count} 张 PNG，含 {cat_count} 个分类子目录）",
+                png_count,
+            )
+        return PathValidation(True, f"有效图标保存目录（已保存 {png_count} 张 PNG）", png_count)
+    return PathValidation(True, "有效图标保存目录（当前为空，查看或批量生成 2D 图标后将自动分类保存）", 0)

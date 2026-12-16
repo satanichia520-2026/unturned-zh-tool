@@ -38,7 +38,9 @@ from .core.assets import (
     structured_attributes,
     unturned_richtext_to_html,
 )
+from .core.icons import detect_icon_category, find_icon_for_asset, icon_save_path
 from .core.unity_assets import resolve_asset_preview
+from .icon_renderer import get_shared_icon_renderer
 from .manual_page import ImagePreview
 from .model_viewer import Model3DPreviewPanel
 from .ui_style import FlowLayout, get_active_theme, make_button, make_card
@@ -48,6 +50,7 @@ class AssetDetailSheet(QWidget):
     """Animated bottom-sheet overlay displaying complete asset details with history navigation."""
 
     open_in_manual_requested = Signal(Path)
+    icon_generated = Signal(str, Path)
     notify_requested = Signal(str, str)
 
     def __init__(self, parent: QWidget) -> None:
@@ -65,7 +68,10 @@ class AssetDetailSheet(QWidget):
         self._preview_icons_enabled = True
         self._preferred_preview_tab = "3d"
         self._icon_lookup: dict[int, Path] = {}
+        self._icon_by_cat: dict[tuple[str, int], Path] = {}
+        self._icons_root: Path | None = None
         self._game_root: Path | None = None
+        self._workshop_root: Path | None = None
 
         self._asset_runner = BackgroundTaskRunner(self)
         self._asset_req_seq = 0
@@ -308,11 +314,17 @@ class AssetDetailSheet(QWidget):
         enable_icons: bool,
         icon_lookup: dict[int, Path],
         game_root: Path | None,
+        icon_by_cat: dict[tuple[str, int], Path] | None = None,
+        icons_root: Path | None = None,
+        workshop_root: Path | None = None,
     ) -> None:
         self._preview_3d_enabled = enable_3d
         self._preview_icons_enabled = enable_icons
         self._icon_lookup = icon_lookup
+        self._icon_by_cat = icon_by_cat if icon_by_cat is not None else {}
+        self._icons_root = icons_root
         self._game_root = game_root
+        self._workshop_root = workshop_root
         self._apply_preview_visibility()
         if self._is_open and self._record is not None:
             self._load_preview_for(self._record)
@@ -526,44 +538,98 @@ class AssetDetailSheet(QWidget):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
+    def _resolve_attachment_from_catalog(self, slot: str, ref: str) -> Path | None:
+        cat = self._catalog
+        if cat is None:
+            return None
+        rec = cat.resolve_item(int(ref), None) if ref.isdigit() else cat.resolve_item(None, ref)
+        if rec is not None and rec.folder.is_dir():
+            return rec.folder
+        return None
+
     def _load_preview_for(self, rec: AssetRecord) -> None:
-        # 2D Icons
+        category = detect_icon_category(
+            rec.folder,
+            game_root=self._game_root,
+            workshop_root=self._workshop_root,
+            origin=rec.origin,
+        )
+
+        # 2D Icons (check categorized save directory first)
         self.image_preview.set_source_pixmap(QPixmap())
-        if self._preview_icons_enabled and rec.asset_id is not None:
-            icon_path = self._icon_lookup.get(rec.asset_id)
+        self.image_preview.setToolTip("")
+        found_2d = False
+        if self._preview_icons_enabled:
+            icon_path: Path | None = None
+            if self._icons_root is not None:
+                icon_path = find_icon_for_asset(
+                    self._icons_root,
+                    category=category,
+                    asset_folder_name=rec.folder.name,
+                    asset_id=rec.asset_id,
+                    by_cat=self._icon_by_cat,
+                    flat=self._icon_lookup,
+                )
+            elif rec.asset_id is not None:
+                icon_path = self._icon_lookup.get(rec.asset_id)
             if icon_path and icon_path.is_file():
                 pix = QPixmap(str(icon_path))
                 if not pix.isNull():
                     self.image_preview.set_source_pixmap(pix)
-                    self.image_preview.setToolTip(str(icon_path))
+                    self.image_preview.setToolTip(f"{icon_path}\n分类：{category}")
+                    found_2d = True
 
-        # 3D Asset async
+        # 3D Asset async (and auto-render 2D icon if missing)
         self._asset_req_seq += 1
         req_id = self._asset_req_seq
-        if not self._preview_3d_enabled:
+        need_render_2d = self._preview_icons_enabled and not found_2d and self._icons_root is not None
+        if not self._preview_3d_enabled and not need_render_2d:
             self.model_viewer.show_message("已在设置中关闭 3D 模型预览")
             return
 
         anchor = rec.english_dat or rec.source_dat
         game_root = self._game_root
-        self.model_viewer.show_loading("正在加载 3D 资产…")
+        icons_root = self._icons_root
+        resolver = self._resolve_attachment_from_catalog
+        if self._preview_3d_enabled:
+            self.model_viewer.show_loading("正在加载 3D 资产…")
+        else:
+            self.model_viewer.show_message("已在设置中关闭 3D 模型预览")
 
         def _launch() -> None:
             if req_id != self._asset_req_seq:
                 return
 
             def _work(_cb, _cancel):
-                return resolve_asset_preview(anchor, game_root=game_root)
+                return resolve_asset_preview(anchor, game_root=game_root, attachment_resolver=resolver)
 
             def _done(data) -> None:
                 if req_id != self._asset_req_seq:
                     return
-                self.model_viewer.set_asset(data)
+                if self._preview_3d_enabled:
+                    self.model_viewer.set_asset(data)
+                if need_render_2d and data is not None and icons_root is not None:
+                    dest = icon_save_path(
+                        icons_root,
+                        category=category,
+                        asset_folder_name=rec.folder.name,
+                        asset_id=rec.asset_id,
+                    )
+                    saved = get_shared_icon_renderer().render_and_save(data, dest)
+                    if saved is not None and saved.is_file():
+                        pix = QPixmap(str(saved))
+                        if not pix.isNull():
+                            self.image_preview.set_source_pixmap(pix)
+                            self.image_preview.setToolTip(f"{saved}\n分类：{category}（离线自动生成）")
+                        if rec.asset_id is not None and rec.asset_id > 0:
+                            self._icon_by_cat[(category, rec.asset_id)] = saved
+                        self.icon_generated.emit(rec.key, saved)
 
             def _fail(msg: str) -> None:
                 if req_id != self._asset_req_seq:
                     return
-                self.model_viewer.show_message(f"3D 资产加载失败：{msg}")
+                if self._preview_3d_enabled:
+                    self.model_viewer.show_message(f"3D 资产加载失败：{msg}")
 
             if not self._asset_runner.start(_work, on_finished=_done, on_failed=_fail):
                 QTimer.singleShot(120, _launch)
