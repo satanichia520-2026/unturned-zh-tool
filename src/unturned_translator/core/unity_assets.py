@@ -55,12 +55,16 @@ class AssetPreviewData:
         return sum(s.triangle_count for s in self.submeshes)
 
 
-# --- Small thread-safe LRU cache for loaded UnityPy environments & attachment indices ---
+# --- Small thread-safe LRU caches for UnityPy environments, textures, MasterBundle configs & attachment indices ---
 _CACHE_LOCK = threading.Lock()
 _BUNDLE_CACHE: OrderedDict[Path, tuple[Any, dict[str, Any]]] = OrderedDict()
-_MAX_CACHED_BUNDLES = 3
+_MAX_CACHED_BUNDLES = 6
 _ATTACH_INDEX_CACHE: OrderedDict[Path, tuple[dict[tuple[str, int], Path], dict[int, Path], dict[str, Path]]] = OrderedDict()
-_MAX_ATTACH_INDICES = 6
+_MAX_ATTACH_INDICES = 8
+_TEX_CACHE: OrderedDict[tuple[int, int], tuple[bytes, tuple[int, int]]] = OrderedDict()
+_MAX_CACHED_TEXTURES = 160
+_MB_CONFIG_CACHE: OrderedDict[Path, tuple[Path, Path, str] | None] = OrderedDict()
+_MAX_MB_CONFIGS = 1024
 
 _ATTACHMENT_SLOTS = ("sight", "magazine", "barrel", "grip", "tactical")
 _SLOT_SUBDIRS: dict[str, tuple[str, ...]] = {
@@ -84,6 +88,8 @@ def clear_bundle_cache() -> None:
     with _CACHE_LOCK:
         _BUNDLE_CACHE.clear()
         _ATTACH_INDEX_CACHE.clear()
+        _TEX_CACHE.clear()
+        _MB_CONFIG_CACHE.clear()
 
 
 def _load_bundle_indexed(bundle_path: Path) -> tuple[Any, dict[str, Any]]:
@@ -192,8 +198,15 @@ def _read_sibling_asset_meta(folder: Path) -> dict[str, str]:
 
 
 def _find_masterbundle_config(folder: Path) -> tuple[Path, Path, str] | None:
-    """Walk upward from folder to find MasterBundle.dat -> (bundle_file, mb_dir, asset_prefix)."""
-    cur = folder.resolve()
+    """Walk upward from folder to find MasterBundle.dat -> (bundle_file, mb_dir, asset_prefix) (cached)."""
+    resolved = folder.resolve()
+    with _CACHE_LOCK:
+        if resolved in _MB_CONFIG_CACHE:
+            _MB_CONFIG_CACHE.move_to_end(resolved)
+            return _MB_CONFIG_CACHE[resolved]
+
+    result: tuple[Path, Path, str] | None = None
+    cur = resolved
     for _ in range(10):
         mb_dat = cur / "MasterBundle.dat"
         if mb_dat.is_file():
@@ -205,13 +218,20 @@ def _find_masterbundle_config(folder: Path) -> tuple[Path, Path, str] | None:
                 if bundle_name:
                     bundle_file = cur / bundle_name
                     if bundle_file.is_file():
-                        return bundle_file, cur, prefix
+                        result = (bundle_file, cur, prefix)
+                        break
             except (OSError, ValueError):
                 pass
         if cur.parent == cur:
             break
         cur = cur.parent
-    return None
+
+    with _CACHE_LOCK:
+        _MB_CONFIG_CACHE[resolved] = result
+        _MB_CONFIG_CACHE.move_to_end(resolved)
+        while len(_MB_CONFIG_CACHE) > _MAX_MB_CONFIGS:
+            _MB_CONFIG_CACHE.popitem(last=False)
+    return result
 
 
 _SKIP_GO_NAMES = {
@@ -298,21 +318,36 @@ def _extract_material(mr_obj: Any, submesh_idx: int) -> tuple[tuple[float, float
         texs = {}
     main_tex = texs.get("_MainTex") or texs.get("_BaseMap")
     tex_pptr = getattr(main_tex, "m_Texture", None) if main_tex is not None else None
-    if tex_pptr is not None and getattr(tex_pptr, "path_id", 0):
-        try:
-            tex_obj = tex_pptr.read()
-            pil_img = tex_obj.image
-            if pil_img is not None:
-                rgba = pil_img.convert("RGBA")
-                # Cap texture size to 512x512 for snappy OpenGL upload & low VRAM
-                if max(rgba.size) > 512:
-                    rgba.thumbnail((512, 512))
-                # Flip vertically so OpenGL bottom-left UV matches Unity/OBJ V coordinate
-                rgba = rgba.transpose(1)  # Image.FLIP_TOP_BOTTOM == 1
-                tex_rgba = rgba.tobytes()
-                tex_size = rgba.size
-        except Exception:  # noqa: BLE001
-            pass
+    tex_pid = getattr(tex_pptr, "path_id", 0) if tex_pptr is not None else 0
+    if tex_pptr is not None and tex_pid:
+        tex_key = (id(getattr(tex_pptr, "assets_file", None)), int(tex_pid))
+        cached_tex = None
+        with _CACHE_LOCK:
+            cached_tex = _TEX_CACHE.get(tex_key)
+            if cached_tex is not None:
+                _TEX_CACHE.move_to_end(tex_key)
+        if cached_tex is not None:
+            tex_rgba, tex_size = cached_tex
+        else:
+            try:
+                tex_obj = tex_pptr.read()
+                pil_img = tex_obj.image
+                if pil_img is not None:
+                    rgba = pil_img.convert("RGBA")
+                    # Cap texture size to 512x512 for snappy OpenGL upload & low VRAM
+                    if max(rgba.size) > 512:
+                        rgba.thumbnail((512, 512))
+                    # Flip vertically so OpenGL bottom-left UV matches Unity/OBJ V coordinate
+                    rgba = rgba.transpose(1)  # Image.FLIP_TOP_BOTTOM == 1
+                    tex_rgba = rgba.tobytes()
+                    tex_size = rgba.size
+                    with _CACHE_LOCK:
+                        _TEX_CACHE[tex_key] = (tex_rgba, tex_size)
+                        _TEX_CACHE.move_to_end(tex_key)
+                        while len(_TEX_CACHE) > _MAX_CACHED_TEXTURES:
+                            _TEX_CACHE.popitem(last=False)
+            except Exception:  # noqa: BLE001
+                pass
 
     return color, tex_rgba, tex_size
 

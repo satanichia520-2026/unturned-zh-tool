@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 import html
 import os
 from pathlib import Path
 import re
-from typing import Callable
+from typing import Any, Callable
 
 from . import OperationCancelled
 from .dat import read_dat
@@ -163,6 +164,22 @@ CATEGORY_TREE_SCHEMA: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] =
 _ITEM_GROUPS = {"items"}
 
 
+_CATEGORY_TAG_LABELS: dict[str, tuple[str, bool, bool]] = {
+    # guid_lower -> (display_label, is_repair, is_salvage)
+    "d739926736374e5ba34b4ac6ffbb5c8f": ("弹药", False, False),
+    "ebe755533bdd42d1871c3ac66b89530f": ("服装", False, False),
+    "31a59b5fec3f4ec5b2887b1ce4acb029": ("路障", False, False),
+    "b0c6cc0a8b4346be89aef697ecdb8e46": ("家具", False, False),
+    "cdb2df24b76d4c6e9d8411c940d8337f": ("装备", False, False),
+    "732ee6ffeb18418985cf4f9fde33dd11": ("修理", True, False),
+    "7ed29f9101ae4523a3b2e389414b7bd9": ("拆解", False, True),
+    "71d9e182c18b4aad8e87778e4f621995": ("建筑", False, False),
+    "d089feb7e43f40c5a7dfcefc36998cfb": ("补给", False, False),
+    "ad1804b6945145f3b308738b0b8ea447": ("工具", False, False),
+    "bfac6026305f4737a95fd275ebff65a6": ("实用设施", False, False),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class BlueprintItemRef:
     item_id: int | None
@@ -179,11 +196,14 @@ class BlueprintSpec:
     tool_id: int | None = None
     tool_guid: str | None = None
     tool_critical: bool = False
+    extra_tools: tuple[BlueprintItemRef, ...] = ()
     skill: str = ""
     skill_level: int = 0
     map_name: str = ""
     is_repair: bool = False
     is_salvage: bool = False
+    bp_name: str = ""
+    requires_heat: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +230,7 @@ class AssetRecord:
     blueprints: tuple[BlueprintSpec, ...]
     english_dat: Path | None = None
     schinese_dat: Path | None = None
+    source_label: str = ""
 
     @property
     def display_name(self) -> str:
@@ -261,7 +282,7 @@ def _parse_int(value: str | None) -> int | None:
 def _parse_id_or_guid(value: str | None) -> tuple[int | None, str | None]:
     if not value:
         return None, None
-    tok = value.strip().split()[0].strip('"')
+    tok = value.strip().split()[0].strip('"{}').replace("-", "")
     if tok.isdigit():
         return int(tok), None
     if len(tok) == 32 and all(c in "0123456789abcdefABCDEF" for c in tok):
@@ -269,7 +290,285 @@ def _parse_id_or_guid(value: str | None) -> tuple[int | None, str | None]:
     return None, None
 
 
-def _parse_blueprints(kv: dict[str, str], owner_id: int | None, owner_guid: str) -> tuple[BlueprintSpec, ...]:
+_ITEM_AMOUNT_EXPR_RE = re.compile(r'^\s*"?([^\s"]+)(?:\s+[xX×]\s*(\d+))?"?\s*$')
+
+
+def _strip_dat_comment(line: str) -> str:
+    """Strip // trailing comment outside double quotes."""
+    in_quotes = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_quotes:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+        else:
+            if ch == '"':
+                in_quotes = True
+            elif ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+                return line[:idx]
+    return line
+
+
+def _unquote_dat_value(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1].replace(r'\"', '"').replace(r"\\", "\\")
+    return s
+
+
+def _split_dat_key_value(line: str) -> tuple[str, str]:
+    s = line.strip()
+    if not s:
+        return "", ""
+    if s[0] == '"':
+        buf: list[str] = []
+        escaped = False
+        end_idx = len(s)
+        for i in range(1, len(s)):
+            ch = s[i]
+            if escaped:
+                buf.append(ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                end_idx = i + 1
+                break
+            else:
+                buf.append(ch)
+        return "".join(buf), s[end_idx:].strip()
+    parts = s.split(None, 1)
+    return parts[0], (parts[1].strip() if len(parts) > 1 else "")
+
+
+def _parse_dat_tree(content: str) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+    """Parse Unturned .dat supporting both flat key/value lines and nested { } / [ ] blocks.
+
+    Returns (top_level_casefolded_map, top_level_scalar_fields).
+    """
+    lines = [_strip_dat_comment(ln).strip() for ln in content.splitlines()]
+    lines = [ln for ln in lines if ln]
+    n = len(lines)
+
+    def _parse_dict(idx: int, stop_brace: bool) -> tuple[dict[str, Any], list[tuple[str, str]], int]:
+        out: dict[str, Any] = {}
+        scalars: list[tuple[str, str]] = []
+        while idx < n:
+            ln = lines[idx]
+            if stop_brace and ln == "}":
+                return out, scalars, idx + 1
+            if ln in ("{", "}", "[", "]"):
+                idx += 1
+                continue
+            key, rest = _split_dat_key_value(ln)
+            idx += 1
+            if not key:
+                continue
+            folded = key.casefold()
+            if rest == "{":
+                val, _sc, idx = _parse_dict(idx, True)
+                out.setdefault(folded, val)
+            elif rest == "[":
+                val, idx = _parse_list(idx)
+                out.setdefault(folded, val)
+            elif not rest and idx < n and lines[idx] == "{":
+                val, _sc, idx = _parse_dict(idx + 1, True)
+                out.setdefault(folded, val)
+            elif not rest and idx < n and lines[idx] == "[":
+                val, idx = _parse_list(idx + 1)
+                out.setdefault(folded, val)
+            else:
+                uval = _unquote_dat_value(rest)
+                out.setdefault(folded, uval)
+                scalars.append((key, uval))
+        return out, scalars, idx
+
+    def _parse_list(idx: int) -> tuple[list[Any], int]:
+        items: list[Any] = []
+        while idx < n:
+            ln = lines[idx]
+            if ln == "]":
+                return items, idx + 1
+            if ln == "{":
+                val, _sc, idx = _parse_dict(idx + 1, True)
+                items.append(val)
+            elif ln == "[":
+                val, idx = _parse_list(idx + 1)
+                items.append(val)
+            elif ln == "}":
+                idx += 1
+            else:
+                items.append(_unquote_dat_value(ln))
+                idx += 1
+        return items, idx
+
+    top_map, top_scalars, _ = _parse_dict(0, False)
+    return top_map, top_scalars
+
+
+def _parse_nested_item_ref(
+    entry: Any,
+    owner_id: int | None,
+    owner_guid: str,
+) -> tuple[BlueprintItemRef | None, bool, bool]:
+    """Parse one InputItems/OutputItems entry -> (ref, is_tool_not_deleted, is_critical)."""
+    if isinstance(entry, dict):
+        raw_id = str(entry.get("id", "")).strip()
+        amt = _parse_int(str(entry.get("amount", ""))) or 1
+        delete_flag = str(entry.get("delete", "true")).strip().lower()
+        is_tool = delete_flag == "false"
+        is_critical = str(entry.get("critical", "false")).strip().lower() == "true"
+        if raw_id.lower() == "this":
+            if owner_id is not None or owner_guid:
+                return BlueprintItemRef(owner_id, owner_guid or None, max(1, amt)), is_tool, is_critical
+            return None, is_tool, is_critical
+        iid, iguid = _parse_id_or_guid(raw_id)
+        if iid is not None or iguid is not None:
+            return BlueprintItemRef(iid, iguid, max(1, amt)), is_tool, is_critical
+        return None, is_tool, is_critical
+
+    if isinstance(entry, str):
+        text = entry.strip()
+        if not text:
+            return None, False, False
+        m = _ITEM_AMOUNT_EXPR_RE.match(text)
+        token = m.group(1) if m else text.split()[0]
+        amt = int(m.group(2)) if (m and m.group(2)) else 1
+        if token.lower() == "this":
+            if owner_id is not None or owner_guid:
+                return BlueprintItemRef(owner_id, owner_guid or None, max(1, amt)), False, False
+            return None, False, False
+        iid, iguid = _parse_id_or_guid(token)
+        if iid is not None or iguid is not None:
+            return BlueprintItemRef(iid, iguid, max(1, amt)), False, False
+    return None, False, False
+
+
+def _parse_nested_blueprints(
+    raw_list: list[Any],
+    owner_id: int | None,
+    owner_guid: str,
+) -> tuple[BlueprintSpec, ...]:
+    """Parse Unturned v3.25+ nested ``Blueprints [ { ... } ]`` list."""
+    specs: list[BlueprintSpec] = []
+    for i, node in enumerate(raw_list):
+        if not isinstance(node, dict):
+            continue
+
+        bp_name = str(node.get("name", "")).strip()
+        operation = str(node.get("operation", "")).strip()
+        cat_tag = str(node.get("categorytag", "")).strip().strip('"{}').replace("-", "").lower()
+
+        is_repair = operation.casefold() == "repairtargetitem"
+        is_fill = operation.casefold() == "filltargetitem"
+        is_salvage = False
+        bp_type = str(node.get("type", "")).strip()
+        if cat_tag in _CATEGORY_TAG_LABELS:
+            cat_label, cat_repair, cat_salvage = _CATEGORY_TAG_LABELS[cat_tag]
+            if not bp_type:
+                bp_type = cat_label
+            if cat_repair:
+                is_repair = True
+            if cat_salvage:
+                is_salvage = True
+        if is_repair and not bp_type:
+            bp_type = "修理"
+        elif is_fill and not bp_type:
+            bp_type = "填充"
+        elif not bp_type:
+            bp_type = bp_name or "合成"
+
+        # Parse InputItems (string | dict | list)
+        raw_inputs = node.get("inputitems")
+        in_entries = raw_inputs if isinstance(raw_inputs, list) else ([raw_inputs] if raw_inputs is not None else [])
+        supplies: list[BlueprintItemRef] = []
+        tools: list[tuple[BlueprintItemRef, bool]] = []
+        for entry in in_entries:
+            ref, is_tool, is_crit = _parse_nested_item_ref(entry, owner_id, owner_guid)
+            if ref is None:
+                continue
+            if is_tool:
+                tools.append((ref, is_crit))
+            else:
+                supplies.append(ref)
+
+        # Parse OutputItems (string | dict | list; defaults to `this` unless repair/fill)
+        raw_outputs = node.get("outputitems")
+        out_entries = raw_outputs if isinstance(raw_outputs, list) else ([raw_outputs] if raw_outputs is not None else [])
+        outputs: list[BlueprintItemRef] = []
+        for entry in out_entries:
+            ref, _t, _c = _parse_nested_item_ref(entry, owner_id, owner_guid)
+            if ref is not None:
+                outputs.append(ref)
+        if not outputs and not is_repair and not is_fill and (owner_id is not None or owner_guid):
+            outputs.append(BlueprintItemRef(owner_id, owner_guid or None, 1))
+
+        # Salvage heuristic if CategoryTag wasn't explicitly Salvage
+        if (
+            not is_repair
+            and not is_fill
+            and not is_salvage
+            and len(supplies) == 1
+            and outputs
+            and (
+                (owner_id is not None and supplies[0].item_id == owner_id)
+                or (owner_guid and supplies[0].item_guid == owner_guid)
+            )
+            and not all(
+                (owner_id is not None and o.item_id == owner_id) or (owner_guid and o.item_guid == owner_guid)
+                for o in outputs
+            )
+        ):
+            is_salvage = True
+
+        primary_tool = tools[0][0] if tools else None
+        primary_tool_crit = tools[0][1] if tools else False
+        extra_tools = tuple(t[0] for t in tools[1:])
+
+        skill = str(node.get("skill", "")).strip()
+        skill_level = _parse_int(str(node.get("skill_level") or node.get("skilllevel") or node.get("level") or "")) or 0
+        map_name = str(node.get("map", "")).strip()
+        req_heat = "requiresheat" in node and str(node.get("requiresheat", "true")).strip().lower() != "false"
+
+        if not supplies and not outputs and not is_repair and not is_fill:
+            continue
+
+        specs.append(
+            BlueprintSpec(
+                index=i,
+                bp_type=bp_type,
+                supplies=tuple(supplies),
+                outputs=tuple(outputs),
+                tool_id=primary_tool.item_id if primary_tool else None,
+                tool_guid=primary_tool.item_guid if primary_tool else None,
+                tool_critical=primary_tool_crit,
+                extra_tools=extra_tools,
+                skill=skill,
+                skill_level=skill_level,
+                map_name=map_name,
+                is_repair=is_repair,
+                is_salvage=is_salvage,
+                bp_name=bp_name,
+                requires_heat=req_heat,
+            )
+        )
+    return tuple(specs)
+
+
+def _parse_blueprints(
+    kv: dict[str, str],
+    owner_id: int | None,
+    owner_guid: str,
+    *,
+    nested_blueprints: list[Any] | None = None,
+) -> tuple[BlueprintSpec, ...]:
+    if isinstance(nested_blueprints, list) and nested_blueprints:
+        return _parse_nested_blueprints(nested_blueprints, owner_id, owner_guid)
+
     bp_count = _parse_int(kv.get("blueprints"))
     if not bp_count or bp_count <= 0:
         return ()
@@ -448,25 +747,32 @@ def _find_asset_dat_files(
     return found
 
 
-def _parse_asset_file(dat_path: Path, root: Path, origin: str) -> AssetRecord | None:
+def _parse_asset_file(
+    dat_path: Path,
+    root: Path,
+    origin: str,
+    *,
+    source_label: str = "",
+    key_prefix: str = "",
+) -> AssetRecord | None:
     try:
-        doc = read_dat(dat_path)
-    except (OSError, ValueError):
+        raw_bytes = dat_path.read_bytes()
+        content = raw_bytes.decode("utf-8-sig", errors="replace")
+    except OSError:
         return None
-    if not doc.entries:
+    if not content.strip():
         return None
 
-    kv: dict[str, str] = {}
-    fields: list[tuple[str, str]] = []
-    for entry in doc.entries:
-        folded = entry.key.casefold()
-        if folded not in kv:
-            kv[folded] = entry.value.strip()
-        fields.append((entry.key, entry.value.strip()))
+    top_map, fields = _parse_dat_tree(content)
+    if not top_map and not fields:
+        return None
+
+    kv: dict[str, str] = {k: v for k, v in top_map.items() if isinstance(v, str)}
+    nested_bps = top_map.get("blueprints") if isinstance(top_map.get("blueprints"), list) else None
 
     raw_type = kv.get("type", "").strip()
     asset_id = _parse_int(kv.get("id"))
-    guid = kv.get("guid", "").strip().lower()
+    guid = kv.get("guid", "").strip().strip('"{}').replace("-", "").lower()
     if not raw_type and asset_id is None and not guid:
         return None
 
@@ -474,7 +780,7 @@ def _parse_asset_file(dat_path: Path, root: Path, origin: str) -> AssetRecord | 
     rarity = _normalize_rarity(kv.get("rarity", ""))
     size_x = _parse_int(kv.get("size_x")) or 0
     size_y = _parse_int(kv.get("size_y")) or 0
-    blueprints = _parse_blueprints(kv, asset_id, guid)
+    blueprints = _parse_blueprints(kv, asset_id, guid, nested_blueprints=nested_bps)
 
     folder = dat_path.parent
     en_name, zh_name, en_desc, zh_desc, en_dat, zh_dat = _extract_localization(folder)
@@ -484,7 +790,8 @@ def _parse_asset_file(dat_path: Path, root: Path, origin: str) -> AssetRecord | 
     except ValueError:
         rel = Path(dat_path.name)
 
-    key = f"{origin}:{rel.as_posix().lower()}"
+    prefix = key_prefix or origin
+    key = f"{prefix}:{rel.as_posix().lower()}"
     return AssetRecord(
         key=key,
         source_dat=dat_path,
@@ -508,6 +815,7 @@ def _parse_asset_file(dat_path: Path, root: Path, origin: str) -> AssetRecord | 
         blueprints=blueprints,
         english_dat=en_dat,
         schinese_dat=zh_dat,
+        source_label=source_label or ("原版" if origin == "vanilla" else root.name),
     )
 
 
@@ -563,10 +871,15 @@ class AssetCatalog:
             # 1. Blueprint producer & reverse-usage index
             for bp in rec.blueprints:
                 if not bp.is_repair and not bp.is_salvage:
-                    for out in bp.outputs:
-                        prod = self.resolve_item(out.item_id, out.item_guid)
-                        if prod is not None:
-                            self.craft_producers[prod.key].append((rec, bp))
+                    resolved_outs = [self.resolve_item(out.item_id, out.item_guid) for out in bp.outputs]
+                    owner_in_outputs = any(prod is not None and prod.key == rec.key for prod in resolved_outs)
+                    for prod in resolved_outs:
+                        if prod is None:
+                            continue
+                        # Skip leftover/change refunds (e.g. Stacked Logs -> Wall + 9 Logs) so raw logs stay leaf materials
+                        if owner_in_outputs and prod.key != rec.key:
+                            continue
+                        self.craft_producers[prod.key].append((rec, bp))
 
                 seen_used: set[str] = set()
                 for sup in bp.supplies:
@@ -576,6 +889,11 @@ class AssetCatalog:
                         self.used_in_blueprints[target.key].append((rec, bp))
                 if bp.tool_id is not None or bp.tool_guid:
                     tool = self.resolve_item(bp.tool_id, bp.tool_guid)
+                    if tool is not None and tool.key != rec.key and tool.key not in seen_used:
+                        seen_used.add(tool.key)
+                        self.used_in_blueprints[tool.key].append((rec, bp))
+                for etool in bp.extra_tools:
+                    tool = self.resolve_item(etool.item_id, etool.item_guid)
                     if tool is not None and tool.key != rec.key and tool.key not in seen_used:
                         seen_used.add(tool.key)
                         self.used_in_blueprints[tool.key].append((rec, bp))
@@ -687,8 +1005,10 @@ class AssetCatalog:
             children: list[CraftingTreeNode] = []
             for sup in chosen.supplies:
                 sub_rec = self.resolve_item(sup.item_id, sup.item_guid)
+                eff_id = sub_rec.asset_id if (sub_rec is not None and sub_rec.asset_id is not None) else sup.item_id
+                eff_guid = sub_rec.guid if (sub_rec is not None and sub_rec.guid) else sup.item_guid
                 children.append(
-                    _expand(sub_rec, sup.item_id, sup.item_guid, sup.amount * batches, depth + 1, next_anc)
+                    _expand(sub_rec, eff_id, eff_guid, sup.amount * batches, depth + 1, next_anc)
                 )
             return CraftingTreeNode(key, item_id, item_guid, label, amount, chosen, tuple(children))
 
@@ -720,53 +1040,98 @@ class AssetCatalog:
         return result
 
 
+def _friendly_root_label(root: Path) -> str:
+    """Derive a concise human-readable mod/map label for a scanned directory."""
+    name = root.name
+    if name.lower() == "bundles" and root.parent != root:
+        return root.parent.name
+    if name.isdigit():
+        try:
+            subdirs = [p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")]
+            if len(subdirs) == 1:
+                return f"{subdirs[0]} ({name})"
+        except OSError:
+            pass
+    return name or str(root)
+
+
 def scan_asset_catalog(
-    primary_root: Path,
+    primary_root: Path | Sequence[Path],
     *,
     vanilla_root: Path | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> AssetCatalog:
-    """Scan mod/map folder (and optional Unturned vanilla Bundles) into an indexed AssetCatalog."""
-    primary = Path(primary_root)
-    if not primary.is_dir():
-        raise ValueError(f"文件夹不存在：{primary}")
+    """Scan one or more mod/map folders (plus optional Unturned vanilla Bundles) into an indexed AssetCatalog."""
+    raw_roots = [Path(primary_root)] if isinstance(primary_root, (str, Path)) else [Path(p) for p in primary_root]
+    primary_roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for p in raw_roots:
+        if not p.is_dir():
+            raise ValueError(f"文件夹不存在：{p}")
+        res = p.resolve()
+        if res not in seen_roots:
+            seen_roots.add(res)
+            primary_roots.append(p)
+    if not primary_roots:
+        raise ValueError("请至少选择一个模组或地图文件夹。")
 
     if progress_cb is not None:
-        progress_cb(0, 0, "正在遍历模组/地图资产文件…")
-    mod_files = _find_asset_dat_files(primary, cancel_check=cancel_check)
+        progress_cb(0, 0, f"正在遍历 {len(primary_roots)} 个模组/地图资产目录…")
+
+    mod_batches: list[tuple[int, Path, str, list[Path]]] = []
+    seen_files: set[Path] = set()
+    total_mod_files = 0
+    for idx, root in enumerate(primary_roots):
+        label = _friendly_root_label(root)
+        files = _find_asset_dat_files(root, cancel_check=cancel_check)
+        deduped: list[Path] = []
+        for f in files:
+            rf = f.resolve()
+            if rf not in seen_files:
+                seen_files.add(rf)
+                deduped.append(f)
+        mod_batches.append((idx, root, label, deduped))
+        total_mod_files += len(deduped)
 
     vanilla_files: list[Path] = []
     vanilla_base: Path | None = None
     if vanilla_root is not None:
         vr = Path(vanilla_root)
         bundles = vr / "Bundles" if (vr / "Bundles").is_dir() else vr
-        if bundles.is_dir() and bundles.resolve() != primary.resolve():
+        if bundles.is_dir() and bundles.resolve() not in seen_roots:
             if progress_cb is not None:
                 progress_cb(0, 0, "正在遍历游戏本体原版资产…")
             vanilla_base = bundles
-            vanilla_files = _find_asset_dat_files(bundles, cancel_check=cancel_check)
+            for f in _find_asset_dat_files(bundles, cancel_check=cancel_check):
+                rf = f.resolve()
+                if rf not in seen_files:
+                    seen_files.add(rf)
+                    vanilla_files.append(f)
 
-    total = len(mod_files) + len(vanilla_files)
+    total = total_mod_files + len(vanilla_files)
     records: list[AssetRecord] = []
     done = 0
 
-    for path in mod_files:
-        done += 1
-        if cancel_check is not None and (done & 31) == 0 and cancel_check():
-            raise OperationCancelled("已取消资产扫描")
-        rec = _parse_asset_file(path, primary, "mod")
-        if rec is not None:
-            records.append(rec)
-        if progress_cb is not None and (done == total or done % 40 == 0):
-            progress_cb(done, total, f"正在解析资产数据：{done} / {total}")
+    multi_mod = len(mod_batches) > 1
+    for idx, root, label, files in mod_batches:
+        key_prefix = f"mod{idx}" if multi_mod else "mod"
+        for path in files:
+            done += 1
+            if cancel_check is not None and (done & 31) == 0 and cancel_check():
+                raise OperationCancelled("已取消资产扫描")
+            rec = _parse_asset_file(path, root, "mod", source_label=label, key_prefix=key_prefix)
+            if rec is not None:
+                records.append(rec)
+            if progress_cb is not None and (done == total or done % 40 == 0):
+                progress_cb(done, total, f"正在解析资产数据：{done} / {total}")
 
     if vanilla_base is not None:
         for path in vanilla_files:
             done += 1
             if cancel_check is not None and (done & 31) == 0 and cancel_check():
                 raise OperationCancelled("已取消资产扫描")
-            rec = _parse_asset_file(path, vanilla_base, "vanilla")
+            rec = _parse_asset_file(path, vanilla_base, "vanilla", source_label="原版", key_prefix="vanilla")
             if rec is not None:
                 records.append(rec)
             if progress_cb is not None and (done == total or done % 40 == 0):
@@ -775,7 +1140,13 @@ def scan_asset_catalog(
     if progress_cb is not None:
         progress_cb(total, total, "正在构建合成配方树与关联索引…")
 
-    records.sort(key=lambda r: (0 if r.origin == "mod" else 1, r.asset_id if r.asset_id is not None else 9999999, r.display_name.casefold()))
+    records.sort(
+        key=lambda r: (
+            0 if r.origin == "mod" else 1,
+            r.asset_id if r.asset_id is not None else 9999999,
+            r.display_name.casefold(),
+        )
+    )
     return AssetCatalog(records)
 
 

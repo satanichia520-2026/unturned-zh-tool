@@ -185,40 +185,46 @@ def validate_workshop_path(path_text: str) -> PathValidation:
     return PathValidation(True, "目录存在（当前未检测到数字编号模组子目录）", 0)
 
 
-def default_icons_save_dir(*, app_dir: Path | None = None) -> Path:
+def default_icons_save_dir(*, app_dir: Path | None = None, create: bool = False) -> Path:
     """Return default Icons save directory (sibling 'Icons' folder next to the app)."""
-    base = Path(app_dir) if app_dir is not None else Path.cwd()
-    return base / "Icons"
+    if app_dir is None:
+        base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path.cwd()
+    else:
+        base = Path(app_dir)
+    target = base / "Icons"
+    if create:
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    return target
 
 
 def detect_icons_path(game_path: Path | None = None, *, app_dir: Path | None = None) -> Path | None:
-    """Return preferred Icons save directory (sibling app Icons first, then existing Extras/Icons)."""
-    if app_dir is not None:
-        return Path(app_dir) / "Icons"
-    if game_path is not None:
-        gp = Path(game_path)
-        for candidate in (gp / "Extras" / "Icons", gp / "Icons"):
-            if candidate.is_dir():
-                return candidate
-    return None
+    """Return preferred Icons save directory (always sibling app Icons folder)."""
+    return default_icons_save_dir(app_dir=app_dir)
 
 
 def validate_icons_path(path_text: str) -> PathValidation:
     text = path_text.strip()
     if not text:
-        return PathValidation(False, "未配置（默认保存在程序同级 Icons 目录，按创意工坊 ID / 原版自动分类）")
+        return PathValidation(False, "未配置（默认在程序同级自动新建 Icons 目录，按 GUID 命名保存）")
     path = Path(text)
     if not path.is_dir():
-        return PathValidation(True, "目录尚未创建（生成 2D 图标时将自动创建，并按创意工坊 ID / 原版分类保存）", 0)
+        return PathValidation(True, "目录尚未创建（保存 2D 图标时将自动创建，并按 GUID 扁平命名）", 0)
     from .icons import count_saved_icons
 
-    png_count, cat_count = count_saved_icons(path)
+    png_count, guid_count = count_saved_icons(path)
     if png_count > 0:
-        if cat_count > 0:
+        if guid_count == png_count:
             return PathValidation(
                 True,
-                f"有效图标保存目录（已保存 {png_count} 张 PNG，含 {cat_count} 个分类子目录）",
+                f"有效图标保存目录（已保存 {png_count} 张 GUID 命名 PNG）",
                 png_count,
             )
-        return PathValidation(True, f"有效图标保存目录（已保存 {png_count} 张 PNG）", png_count)
-    return PathValidation(True, "有效图标保存目录（当前为空，查看或批量生成 2D 图标后将自动分类保存）", 0)
+        return PathValidation(
+            True,
+            f"有效图标保存目录（已保存 {png_count} 张 PNG，其中 {guid_count} 张为 GUID 命名）",
+            png_count,
+        )
+    return PathValidation(True, "有效图标保存目录（当前为空，扫描资产后将自动流式生成并按 GUID 保存）", 0)

@@ -1,4 +1,16 @@
-"""Offline parser and safe saver for Unturned GPS/Chart map location nodes."""
+"""Read-only parser for Unturned GPS/Chart map location nodes + native Schinese.dat saver.
+
+Unturned natively localizes GPS / Paper Chart location labels via
+``SDG.Unturned.PlayerDashboardInformationUI.createLocationNameLabels``:
+each ``LocationDevkitNode.locationName`` has spaces replaced with underscores
+(``locationName.Replace(' ', '_')``) and is looked up case-insensitively in
+``Level.info.getLocalization()`` (``<MapRoot>/Schinese.dat``).
+
+Writing translations exclusively to ``<MapRoot>/Schinese.dat`` leaves
+``Level.hierarchy`` and ``Environment/Nodes.dat`` completely untouched, so
+teleporters / quests / commands never break and multiplayer file-hash
+verification stays 100% intact.
+"""
 
 from __future__ import annotations
 
@@ -10,8 +22,9 @@ import re
 import struct
 import tempfile
 
+from .dat import _ENTRY, _unescape, read_dat
 from .excel import read_xlsx, write_xlsx
-from .export import backup_file
+from .export import backup_file, format_dat_entry
 
 
 class LocationCategory(StrEnum):
@@ -43,6 +56,22 @@ _LEVEL_SIZES: dict[int, tuple[str, int]] = {
 }
 
 
+def location_dat_key(location_name: str) -> str:
+    """Convert LocationDevkitNode.locationName into the exact Unturned Schinese.dat key."""
+    return location_name.replace(" ", "_")
+
+
+def _format_location_entry(key: str, value: str) -> str:
+    formatted_key = key
+    if formatted_key.startswith("//"):
+        formatted_key = '"' + formatted_key.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        formatted_val = value
+        if formatted_val.startswith('"') or formatted_val != formatted_val.strip():
+            formatted_val = '"' + formatted_val.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        return f"{formatted_key} {formatted_val}" if formatted_val else formatted_key
+    return format_dat_entry(formatted_key, value)
+
+
 @dataclass(frozen=True, slots=True)
 class MapLocationNode:
     node_id: str
@@ -54,6 +83,19 @@ class MapLocationNode:
     category: LocationCategory
     category_reason: str
     legacy_index: int | None = None
+    translated_name: str = ""
+
+    @property
+    def dat_key(self) -> str:
+        return location_dat_key(self.name)
+
+    @property
+    def effective_name(self) -> str:
+        return self.translated_name or self.name
+
+    @property
+    def is_translated(self) -> bool:
+        return bool(self.translated_name.strip())
 
     @property
     def display_id(self) -> str:
@@ -74,7 +116,7 @@ class _ParsedHierarchyLocation:
     name: str
     is_visible_on_map: bool
     position: tuple[float, float, float]
-    value_span: tuple[int, int]  # span of raw quoted value content inside quotes
+    value_span: tuple[int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +125,7 @@ class _ParsedLegacyNode:
     position: tuple[float, float, float]
     prefix_bytes: bytes  # 13 bytes: float32*3 + uint8 type
     name: str | None
-    payload_bytes: bytes  # for non-location nodes, exact trailing bytes
+    payload_bytes: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +136,9 @@ class MapLocationDocument:
     level_dat_path: Path | None
     map_size: MapSizeInfo | None
     nodes: tuple[MapLocationNode, ...]
+    schinese_path: Path
+    schinese_exists: bool
+    english_path: Path | None = None
     nodes_dat_version: int | None = None
     nodes_dat_parsed: bool = False
 
@@ -105,14 +150,30 @@ class MapLocationDocument:
     def other_count(self) -> int:
         return sum(1 for n in self.nodes if n.category is LocationCategory.OTHER)
 
+    @property
+    def translated_count(self) -> int:
+        return sum(1 for n in self.nodes if n.is_translated)
+
+    @property
+    def main_translated_count(self) -> int:
+        return sum(1 for n in self.nodes if n.category is LocationCategory.MAIN_MAP and n.is_translated)
+
+    @property
+    def other_translated_count(self) -> int:
+        return sum(1 for n in self.nodes if n.category is LocationCategory.OTHER and n.is_translated)
+
 
 @dataclass(frozen=True, slots=True)
 class MapLocationSaveResult:
     updated_count: int
-    hierarchy_written: bool
-    nodes_dat_written: bool
-    hierarchy_backup: Path | None = None
-    nodes_backup: Path | None = None
+    removed_count: int
+    schinese_path: Path
+    created: bool = False
+    backup_path: Path | None = None
+
+    @property
+    def total_changes(self) -> int:
+        return self.updated_count + self.removed_count
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +203,20 @@ def read_level_size(level_dat: Path) -> MapSizeInfo | None:
     return MapSizeInfo(code=size_code, name=entry[0], size=entry[1])
 
 
+def _find_case_insensitive_file(folder: Path, filename_lower: str) -> Path | None:
+    default_name = "Schinese.dat" if filename_lower == "schinese.dat" else "English.dat"
+    preferred = folder / default_name
+    if preferred.is_file():
+        return preferred
+    try:
+        for child in folder.iterdir():
+            if child.is_file() and child.name.lower() == filename_lower:
+                return child
+    except OSError:
+        return None
+    return None
+
+
 def _unescape_hierarchy_string(raw: str) -> str:
     result: list[str] = []
     i = 0
@@ -157,10 +232,6 @@ def _unescape_hierarchy_string(raw: str) -> str:
         result.append(ch)
         i += 1
     return "".join(result)
-
-
-def _escape_hierarchy_string(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _find_matching_brace(text: str, open_index: int) -> int:
@@ -204,7 +275,6 @@ _VISIBLE_RE = re.compile(r'"IsVisibleOnMap"\s+"([^"]*)"')
 def _parse_hierarchy_text(text: str) -> list[_ParsedHierarchyLocation]:
     parsed: list[_ParsedHierarchyLocation] = []
     for match in _LOCATION_TYPE_RE.finditer(text):
-        # Find enclosing item block brace before "Type"
         open_brace = text.rfind("{", 0, match.start())
         if open_brace == -1:
             continue
@@ -288,23 +358,23 @@ def _parse_nodes_dat_bytes(raw: bytes) -> tuple[int, list[_ParsedLegacyNode]] | 
             elif ntype == 1:  # SAFEZONE
                 size = 4
                 if version >= 2:
-                    size += 1  # isHeight
+                    size += 1
                 if version >= 5:
-                    size += 2  # noWeapons, noBuildables
+                    size += 2
                 if pos + size > len(raw):
                     return None
                 payload = raw[pos : pos + size]
                 pos += size
                 nodes.append(_ParsedLegacyNode(1, (x, y, z), prefix, None, payload))
             elif ntype == 2:  # PURCHASE
-                size = 4 + 2 + 4  # radius, id, cost
+                size = 4 + 2 + 4
                 if pos + size > len(raw):
                     return None
                 payload = raw[pos : pos + size]
                 pos += size
                 nodes.append(_ParsedLegacyNode(2, (x, y, z), prefix, None, payload))
             elif ntype == 3:  # ARENA
-                size = 4  # radius
+                size = 4
                 if pos + size > len(raw):
                     return None
                 payload = raw[pos : pos + size]
@@ -318,7 +388,7 @@ def _parse_nodes_dat_bytes(raw: bytes) -> tuple[int, list[_ParsedLegacyNode]] | 
                 pos += size
                 nodes.append(_ParsedLegacyNode(4, (x, y, z), prefix, None, payload))
             elif ntype == 5:  # AIRDROP
-                size = 2  # id
+                size = 2
                 if pos + size > len(raw):
                     return None
                 payload = raw[pos : pos + size]
@@ -327,15 +397,15 @@ def _parse_nodes_dat_bytes(raw: bytes) -> tuple[int, list[_ParsedLegacyNode]] | 
             elif ntype == 6:  # EFFECT
                 size = 0
                 if version >= 6:
-                    size += 1  # shape
-                size += 4  # radius
+                    size += 1
+                size += 4
                 if version >= 6:
-                    size += 12  # bounds vector3
-                size += 2  # effect id
+                    size += 12
+                size += 2
                 if version >= 4:
-                    size += 1  # noWater
+                    size += 1
                 if version >= 7:
-                    size += 1  # noLighting
+                    size += 1
                 if pos + size > len(raw):
                     return None
                 payload = raw[pos : pos + size]
@@ -390,7 +460,7 @@ def _distance_sq(a: tuple[float, float, float], b: tuple[float, float, float]) -
 
 
 def load_map_locations(map_root: Path) -> MapLocationDocument:
-    """Load and classify all GPS/Chart location nodes from a map directory."""
+    """Read-only load of map location nodes + existing translations from <map_root>/Schinese.dat."""
     root = Path(map_root)
     if not root.is_dir():
         raise ValueError(f"地图文件夹不存在：{root}")
@@ -405,6 +475,19 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
         raise ValueError(f"未在 {root} 找到 Level.hierarchy 或 Environment/Nodes.dat，请选择地图根目录。")
 
     map_size = read_level_size(level_dat_path) if level_dat_path.is_file() else None
+
+    existing_schinese = _find_case_insensitive_file(root, "schinese.dat")
+    schinese_path = existing_schinese if existing_schinese is not None else (root / "Schinese.dat")
+    schinese_exists = existing_schinese is not None
+    english_path = _find_case_insensitive_file(root, "english.dat")
+
+    zh_by_key: dict[str, str] = {}
+    if schinese_exists:
+        try:
+            zh_doc = read_dat(schinese_path)
+            zh_by_key = {entry.key.casefold(): entry.value for entry in zh_doc.entries}
+        except (OSError, ValueError):
+            zh_by_key = {}
 
     h_locs: list[_ParsedHierarchyLocation] = []
     if has_hierarchy:
@@ -451,6 +534,7 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
             map_size=map_size,
             source_kind=source_kind,
         )
+        translated = zh_by_key.get(location_dat_key(hloc.name).casefold(), "")
         nodes.append(
             MapLocationNode(
                 node_id=f"hierarchy:{hloc.instance_id}",
@@ -462,18 +546,17 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
                 category=category,
                 category_reason=reason,
                 legacy_index=best_legacy_idx,
+                translated_name=translated,
             )
         )
 
-    # Append any legacy-only Nodes.dat location nodes not present in Level.hierarchy
     for l_idx, lnode in legacy_loc_indices:
         if l_idx in matched_legacy:
             continue
-        source_kind = "nodes_only" if has_hierarchy else "nodes_only"
-        # If there is NO Level.hierarchy at all, this is a pure legacy map: classify by bounds!
+        loc_name = lnode.name or ""
         if not has_hierarchy:
             category, reason = _classify_location(
-                name=lnode.name or "",
+                name=loc_name,
                 is_visible_on_map=True,
                 position=lnode.position,
                 map_size=map_size,
@@ -482,27 +565,28 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
             reason = f"{reason}（旧版 Nodes.dat）"
         else:
             category, reason = _classify_location(
-                name=lnode.name or "",
+                name=loc_name,
                 is_visible_on_map=True,
                 position=lnode.position,
                 map_size=map_size,
                 source_kind="nodes_only",
             )
+        translated = zh_by_key.get(location_dat_key(loc_name).casefold(), "")
         nodes.append(
             MapLocationNode(
                 node_id=f"nodes:{l_idx}",
                 instance_id=None,
-                source_kind=source_kind,
-                name=lnode.name or "",
+                source_kind="nodes_only",
+                name=loc_name,
                 is_visible_on_map=True,
                 position=lnode.position,
                 category=category,
                 category_reason=reason,
                 legacy_index=l_idx,
+                translated_name=translated,
             )
         )
 
-    # Sort: MAIN_MAP first, then OTHER (preserving original order inside each group)
     nodes.sort(key=lambda item: 0 if item.category is LocationCategory.MAIN_MAP else 1)
 
     return MapLocationDocument(
@@ -512,118 +596,178 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
         level_dat_path=level_dat_path if level_dat_path.is_file() else None,
         map_size=map_size,
         nodes=tuple(nodes),
+        schinese_path=schinese_path,
+        schinese_exists=schinese_exists,
+        english_path=english_path,
         nodes_dat_version=legacy_parsed[0] if legacy_parsed is not None else None,
         nodes_dat_parsed=legacy_parsed is not None,
     )
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> Path:
-    backup = backup_file(target)
-    temporary: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile("wb", dir=target.parent, suffix=".tmp", delete=False) as tmp:
-            temporary = tmp.name
-            tmp.write(data)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(temporary, target)
-    finally:
-        if temporary and os.path.exists(temporary):
-            os.unlink(temporary)
-    return backup
+def _extract_line_key(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("//"):
+        return None
+    match = _ENTRY.fullmatch(line)
+    if match is None:
+        return None
+    return _unescape(match.group(1)) if match.group(1) is not None else match.group(2)
 
 
 def save_map_locations(
     doc: MapLocationDocument,
-    updated_names: dict[str, str],
-    *,
-    sync_nodes_dat: bool = True,
+    updated_translations: dict[str, str],
 ) -> MapLocationSaveResult:
-    """Safely update LocationName in Level.hierarchy (and optionally Environment/Nodes.dat) with .bak backups."""
+    """Save map location translations exclusively into <map_root>/Schinese.dat.
+
+    - Never touches ``Level.hierarchy`` or ``Environment/Nodes.dat``.
+    - Preserves all existing non-location keys (``Name``, ``Description``, ``Tip_*``, comments, etc.).
+    - Creates a ``.bak`` backup before overwriting an existing ``Schinese.dat`` and replaces atomically.
+    - Clearing a translation removes that location key from ``Schinese.dat`` (falling back to English).
+    """
     node_by_id = {node.node_id: node for node in doc.nodes}
-    changes: dict[str, str] = {}
-    for node_id, new_name in updated_names.items():
-        node = node_by_id.get(node_id)
+    node_by_key = {node.dat_key.casefold(): node for node in doc.nodes}
+
+    # Resolve edits into folded_dat_key -> (canonical_dat_key, new_value)
+    desired_by_key: dict[str, tuple[str, str]] = {}
+    for identifier, new_value in updated_translations.items():
+        node = node_by_id.get(identifier) or node_by_key.get(identifier.casefold())
         if node is None:
             continue
-        if not isinstance(new_name, str) or "\n" in new_name or "\r" in new_name:
-            raise ValueError(f"地名必须是单行文本：{node.name}")
-        if new_name != node.name:
-            changes[node_id] = new_name
+        if not isinstance(new_value, str) or "\n" in new_value or "\r" in new_value:
+            raise ValueError(f"地名译文必须是单行文本：{node.name}")
+        cleaned = new_value.strip()
+        if cleaned == node.translated_name.strip():
+            continue
+        desired_by_key[node.dat_key.casefold()] = (node.dat_key, cleaned)
 
-    if not changes:
-        return MapLocationSaveResult(0, False, False)
+    if not desired_by_key:
+        return MapLocationSaveResult(
+            updated_count=0,
+            removed_count=0,
+            schinese_path=doc.schinese_path,
+            created=False,
+        )
 
-    hierarchy_written = False
-    nodes_dat_written = False
-    hierarchy_backup: Path | None = None
-    nodes_backup: Path | None = None
+    # Protect any keys that belong to English.dat (e.g. Description/Tip_*) from accidental deletion
+    english_keys: set[str] = set()
+    english_bom = False
+    english_newline: str | None = None
+    if doc.english_path is not None and doc.english_path.is_file():
+        try:
+            en_doc = read_dat(doc.english_path)
+            english_keys = set(en_doc.by_key())
+            english_bom = en_doc.has_bom
+            english_newline = en_doc.newline
+        except (OSError, ValueError):
+            english_keys = set()
 
-    # 1. Update Level.hierarchy using exact value spans
-    hierarchy_changes = {
-        node_by_id[nid].instance_id: new_name
-        for nid, new_name in changes.items()
-        if node_by_id[nid].instance_id is not None
-    }
-    if hierarchy_changes and doc.hierarchy_path is not None and doc.hierarchy_path.is_file():
-        raw_bytes = doc.hierarchy_path.read_bytes()
+    target = doc.schinese_path
+    existed = target.is_file()
+    existing_lines: list[str] = []
+    has_bom = english_bom
+    newline = english_newline or "\n"
+
+    if existed:
+        raw_bytes = target.read_bytes()
         has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
-        text = raw_bytes[3:].decode("utf-8") if has_bom else raw_bytes.decode("utf-8")
-        h_locs = _parse_hierarchy_text(text)
+        try:
+            content = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"现有 Schinese.dat 不是有效的 UTF-8 文件：{target}") from exc
+        newline = "\r\n" if "\r\n" in content else "\n" if "\n" in content else newline
+        existing_lines = content.splitlines()
 
-        replacements: list[tuple[int, int, str]] = []
-        for hloc in h_locs:
-            if hloc.instance_id in hierarchy_changes:
-                escaped = _escape_hierarchy_string(hierarchy_changes[hloc.instance_id])
-                replacements.append((hloc.value_span[0], hloc.value_span[1], escaped))
+    new_lines: list[str] = []
+    handled_keys: set[str] = set()
+    updated_count = 0
+    removed_count = 0
 
-        if replacements:
-            replacements.sort(key=lambda r: r[0], reverse=True)
-            pieces = text
-            for start, end, repl in replacements:
-                pieces = pieces[:start] + repl + pieces[end:]
-            out_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + pieces.encode("utf-8")
-            hierarchy_backup = _atomic_write_bytes(doc.hierarchy_path, out_bytes)
-            hierarchy_written = True
+    for line in existing_lines:
+        key = _extract_line_key(line)
+        folded = key.casefold() if key is not None else None
+        if folded is not None and folded in desired_by_key:
+            canon_key, new_val = desired_by_key[folded]
+            if folded in handled_keys:
+                # Deduplicate any duplicate occurrences of the same location key
+                continue
+            handled_keys.add(folded)
+            if new_val:
+                new_lines.append(_format_location_entry(key or canon_key, new_val))
+                updated_count += 1
+            elif folded in english_keys:
+                # Keep line untouched if key is owned by English.dat
+                new_lines.append(line)
+            else:
+                removed_count += 1
+        else:
+            new_lines.append(line)
 
-    # 2. Optionally update Environment/Nodes.dat
-    legacy_changes: dict[int, str] = {}
-    for nid, new_name in changes.items():
-        node = node_by_id[nid]
-        if node.legacy_index is not None and (sync_nodes_dat or node.instance_id is None):
-            encoded = new_name.encode("utf-8")
-            if len(encoded) > 255:
-                raise ValueError(f"地名 UTF-8 字节长度超过旧版 Nodes.dat 上限（255 字节）：{new_name}")
-            legacy_changes[node.legacy_index] = new_name
+    # Append newly added location translations in document order
+    append_lines: list[str] = []
+    appended_keys: set[str] = set()
+    for node in doc.nodes:
+        folded = node.dat_key.casefold()
+        if folded in desired_by_key and folded not in handled_keys and folded not in appended_keys:
+            canon_key, new_val = desired_by_key[folded]
+            if new_val:
+                append_lines.append(_format_location_entry(canon_key, new_val))
+                appended_keys.add(folded)
+                updated_count += 1
 
-    if legacy_changes and doc.nodes_dat_path is not None and doc.nodes_dat_path.is_file() and doc.nodes_dat_parsed:
-        parsed = _parse_nodes_dat_bytes(doc.nodes_dat_path.read_bytes())
-        if parsed is not None:
-            version, lnodes = parsed
-            out = bytearray([version, len(lnodes)])
-            for idx, lnode in enumerate(lnodes):
-                out.extend(lnode.prefix_bytes)
-                if lnode.node_type == 0:
-                    name_text = legacy_changes.get(idx, lnode.name or "")
-                    encoded = name_text.encode("utf-8")
-                    out.append(len(encoded))
-                    out.extend(encoded)
-                else:
-                    out.extend(lnode.payload_bytes)
-            nodes_backup = _atomic_write_bytes(doc.nodes_dat_path, bytes(out))
-            nodes_dat_written = True
+    if append_lines:
+        if new_lines and new_lines[-1].strip():
+            new_lines.append("")
+        new_lines.extend(append_lines)
+
+    if updated_count == 0 and removed_count == 0:
+        return MapLocationSaveResult(
+            updated_count=0,
+            removed_count=0,
+            schinese_path=target,
+            created=False,
+        )
+
+    # Trim trailing redundant blank lines while keeping single trailing newline
+    while len(new_lines) > 1 and not new_lines[-1].strip() and not new_lines[-2].strip():
+        new_lines.pop()
+
+    out_text = (newline.join(new_lines) + newline) if new_lines else ""
+    encoding = "utf-8-sig" if has_bom else "utf-8"
+
+    backup_path: Path | None = None
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding=encoding,
+            newline="",
+            dir=target.parent,
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            temporary = tmp.name
+            tmp.write(out_text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        if existed:
+            backup_path = backup_file(target)
+        os.replace(temporary, target)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
 
     return MapLocationSaveResult(
-        updated_count=len(changes),
-        hierarchy_written=hierarchy_written,
-        nodes_dat_written=nodes_dat_written,
-        hierarchy_backup=hierarchy_backup,
-        nodes_backup=nodes_backup,
+        updated_count=updated_count,
+        removed_count=removed_count,
+        schinese_path=target,
+        created=not existed,
+        backup_path=backup_path,
     )
 
 
 def find_map_node_files(root: Path) -> list[MapNodeFileInfo]:
-    """Find map location node files (Level.hierarchy / Environment/Nodes.dat) under root."""
+    """Find map location node files (Level.hierarchy / Environment/Nodes.dat) under root (read-only helper)."""
     base = Path(root)
     if not base.is_dir():
         return []
@@ -672,7 +816,15 @@ def find_map_node_files(root: Path) -> list[MapNodeFileInfo]:
     return found
 
 
-_LOC_EXCEL_HEADERS = ["节点ID", "区域分类", "地图可见", "坐标", "当前地名", "目标地名", "备注"]
+_LOC_EXCEL_HEADERS = [
+    "地名键名 (Schinese.dat)",
+    "区域分类",
+    "地图可见",
+    "坐标",
+    "英文原名",
+    "中文译名",
+    "备注",
+]
 
 
 def export_map_locations_to_xlsx(
@@ -682,20 +834,21 @@ def export_map_locations_to_xlsx(
     current_edits: dict[str, str] | None = None,
     only_main_map: bool = False,
 ) -> tuple[int, Path]:
-    """Export map location nodes to a round-trip editable .xlsx workbook."""
+    """Export map location nodes and their Schinese.dat translations to a round-trip editable .xlsx."""
     edits = current_edits or {}
     rows: list[list[str]] = []
     for node in doc.nodes:
         if only_main_map and node.category is not LocationCategory.MAIN_MAP:
             continue
+        translated = edits.get(node.node_id, node.translated_name)
         rows.append(
             [
-                node.node_id,
+                node.dat_key,
                 str(node.category),
                 "显示" if node.is_visible_on_map else "隐藏",
                 node.position_xz_text,
                 node.name,
-                edits.get(node.node_id, node.name),
+                translated,
                 node.category_reason,
             ]
         )
@@ -707,17 +860,37 @@ def export_map_locations_to_xlsx(
 
 
 def read_map_locations_from_xlsx(xlsx_path: Path) -> dict[str, str]:
-    """Read node_id -> target_name mapping from an exported map locations .xlsx."""
+    """Read key/id -> Chinese translation mapping from an exported map locations .xlsx.
+
+    Supports both the new ``地名键名 (Schinese.dat)`` + ``中文译名`` format and the legacy
+    ``节点ID`` + ``目标地名`` format.
+    """
     headers, rows = read_xlsx(xlsx_path)
     header_map = {h.strip(): idx for idx, h in enumerate(headers) if h.strip()}
-    id_col = header_map.get("节点ID")
-    target_col = header_map.get("目标地名")
-    if id_col is None or target_col is None:
-        raise ValueError("Excel 缺少必要列：必须包含“节点ID”和“目标地名”。")
+
+    key_col = (
+        header_map.get("地名键名 (Schinese.dat)")
+        if "地名键名 (Schinese.dat)" in header_map
+        else header_map.get("节点ID")
+    )
+    if key_col is None and "英文原名" in header_map:
+        key_col = header_map["英文原名"]
+
+    val_col = (
+        header_map.get("中文译名")
+        if "中文译名" in header_map
+        else header_map.get("目标地名")
+    )
+
+    if key_col is None or val_col is None:
+        raise ValueError("Excel 缺少必要列：必须包含“地名键名 (Schinese.dat)”（或“节点ID”）和“中文译名”（或“目标地名”）。")
+
+    using_english_col = key_col == header_map.get("英文原名")
     result: dict[str, str] = {}
     for row in rows:
-        node_id = row[id_col].strip() if id_col < len(row) else ""
-        target = row[target_col].strip() if target_col < len(row) else ""
-        if node_id and target:
-            result[node_id] = target
+        raw_key = row[key_col].strip() if key_col < len(row) else ""
+        target = row[val_col].strip() if val_col < len(row) else ""
+        if raw_key and target:
+            key = location_dat_key(raw_key) if using_english_col else raw_key
+            result[key] = target
     return result

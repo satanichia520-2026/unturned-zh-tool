@@ -38,9 +38,9 @@ from .core.assets import (
     structured_attributes,
     unturned_richtext_to_html,
 )
-from .core.icons import detect_icon_category, find_icon_for_asset, icon_save_path
+from .core.icons import detect_icon_category, find_icon_for_asset, icon_save_path, normalize_guid
 from .core.unity_assets import resolve_asset_preview
-from .icon_renderer import get_shared_icon_renderer
+from .icon_renderer import get_shared_icon_renderer, prepare_icon_render
 from .manual_page import ImagePreview
 from .model_viewer import Model3DPreviewPanel
 from .ui_style import FlowLayout, get_active_theme, make_button, make_card
@@ -69,6 +69,7 @@ class AssetDetailSheet(QWidget):
         self._preferred_preview_tab = "3d"
         self._icon_lookup: dict[int, Path] = {}
         self._icon_by_cat: dict[tuple[str, int], Path] = {}
+        self._icon_by_guid: dict[str, Path] = {}
         self._icons_root: Path | None = None
         self._game_root: Path | None = None
         self._workshop_root: Path | None = None
@@ -315,6 +316,7 @@ class AssetDetailSheet(QWidget):
         icon_lookup: dict[int, Path],
         game_root: Path | None,
         icon_by_cat: dict[tuple[str, int], Path] | None = None,
+        icon_by_guid: dict[str, Path] | None = None,
         icons_root: Path | None = None,
         workshop_root: Path | None = None,
     ) -> None:
@@ -322,6 +324,7 @@ class AssetDetailSheet(QWidget):
         self._preview_icons_enabled = enable_icons
         self._icon_lookup = icon_lookup
         self._icon_by_cat = icon_by_cat if icon_by_cat is not None else {}
+        self._icon_by_guid = icon_by_guid if icon_by_guid is not None else {}
         self._icons_root = icons_root
         self._game_root = game_root
         self._workshop_root = workshop_root
@@ -481,7 +484,7 @@ class AssetDetailSheet(QWidget):
 
         self.id_badge.setText(f"ID {rec.asset_id}" if rec.asset_id is not None else "无数字 ID")
         self.type_badge.setText(rec.type_label)
-        self.origin_badge.setText("游戏原版" if rec.origin == "vanilla" else "当前模组")
+        self.origin_badge.setText("游戏原版" if rec.origin == "vanilla" else (rec.source_label or "当前模组"))
 
         self.copy_id_btn.setEnabled(rec.asset_id is not None)
         self.copy_guid_btn.setEnabled(bool(rec.guid))
@@ -555,7 +558,7 @@ class AssetDetailSheet(QWidget):
             origin=rec.origin,
         )
 
-        # 2D Icons (check categorized save directory first)
+        # 2D Icons (check flat GUID save directory first, then legacy fallback)
         self.image_preview.set_source_pixmap(QPixmap())
         self.image_preview.setToolTip("")
         found_2d = False
@@ -564,9 +567,12 @@ class AssetDetailSheet(QWidget):
             if self._icons_root is not None:
                 icon_path = find_icon_for_asset(
                     self._icons_root,
+                    asset_guid=rec.guid,
                     category=category,
                     asset_folder_name=rec.folder.name,
                     asset_id=rec.asset_id,
+                    asset_path=rec.folder,
+                    by_guid=self._icon_by_guid,
                     by_cat=self._icon_by_cat,
                     flat=self._icon_lookup,
                 )
@@ -576,7 +582,7 @@ class AssetDetailSheet(QWidget):
                 pix = QPixmap(str(icon_path))
                 if not pix.isNull():
                     self.image_preview.set_source_pixmap(pix)
-                    self.image_preview.setToolTip(f"{icon_path}\n分类：{category}")
+                    self.image_preview.setToolTip(str(icon_path))
                     found_2d = True
 
         # 3D Asset async (and auto-render 2D icon if missing)
@@ -601,28 +607,37 @@ class AssetDetailSheet(QWidget):
                 return
 
             def _work(_cb, _cancel):
-                return resolve_asset_preview(anchor, game_root=game_root, attachment_resolver=resolver)
+                data = resolve_asset_preview(anchor, game_root=game_root, attachment_resolver=resolver)
+                prepared = prepare_icon_render(data) if (need_render_2d and data is not None) else None
+                return data, prepared
 
-            def _done(data) -> None:
+            def _done(payload) -> None:
                 if req_id != self._asset_req_seq:
                     return
+                data, prepared = payload
                 if self._preview_3d_enabled:
                     self.model_viewer.set_asset(data)
-                if need_render_2d and data is not None and icons_root is not None:
+                if need_render_2d and prepared is not None and icons_root is not None:
                     dest = icon_save_path(
                         icons_root,
-                        category=category,
+                        asset_guid=rec.guid,
                         asset_folder_name=rec.folder.name,
                         asset_id=rec.asset_id,
+                        asset_path=rec.folder,
+                        category=category,
                     )
-                    saved = get_shared_icon_renderer().render_and_save(data, dest)
-                    if saved is not None and saved.is_file():
-                        pix = QPixmap(str(saved))
+                    img = get_shared_icon_renderer().render_prepared_and_queue_save(prepared, dest)
+                    if img is not None and not img.isNull():
+                        pix = QPixmap.fromImage(img)
                         if not pix.isNull():
                             self.image_preview.set_source_pixmap(pix)
-                            self.image_preview.setToolTip(f"{saved}\n分类：{category}（离线自动生成）")
+                            self.image_preview.setToolTip(f"{dest}（离线自动生成）")
+                        norm_guid = normalize_guid(rec.guid)
+                        if norm_guid:
+                            self._icon_by_guid[norm_guid] = dest
                         if rec.asset_id is not None and rec.asset_id > 0:
-                            self._icon_by_cat[(category, rec.asset_id)] = saved
+                            self._icon_by_cat[(category, rec.asset_id)] = dest
+                        self.icon_generated.emit(rec.key, dest)
                         self.icon_generated.emit(rec.key, saved)
 
             def _fail(msg: str) -> None:
@@ -715,7 +730,15 @@ class AssetDetailSheet(QWidget):
         used_in = catalog.used_in_blueprints.get(rec.key, [])
 
         bp_count = len(own_bps) + len(ext_producers)
-        self.detail_tabs.setTabText(1, f"合成与配方树 ({bp_count})" if bp_count else "合成与配方树")
+        used_cnt = len(used_in)
+        if bp_count and used_cnt:
+            self.detail_tabs.setTabText(1, f"合成与配方树 ({bp_count}配方/{used_cnt}用途)")
+        elif bp_count:
+            self.detail_tabs.setTabText(1, f"合成与配方树 ({bp_count})")
+        elif used_cnt:
+            self.detail_tabs.setTabText(1, f"合成与配方树 ({used_cnt}用途)")
+        else:
+            self.detail_tabs.setTabText(1, "合成与配方树")
 
         if own_bps or ext_producers:
             sec1 = QLabel("一、本物品相关配方（点击任意材料可跳转查看）")
@@ -806,9 +829,16 @@ class AssetDetailSheet(QWidget):
             wrap = QWidget()
             flow = FlowLayout(wrap, margin=0, h_spacing=6, v_spacing=6)
             for target_rec, bp in used_in[:60]:
-                role_tag = "工具" if (
-                    (rec.asset_id is not None and bp.tool_id == rec.asset_id) or (rec.guid and bp.tool_guid == rec.guid)
-                ) else "材料"
+                is_tool = (
+                    (rec.asset_id is not None and bp.tool_id == rec.asset_id)
+                    or (rec.guid and bp.tool_guid == rec.guid)
+                    or any(
+                        (rec.asset_id is not None and et.item_id == rec.asset_id)
+                        or (rec.guid and et.item_guid == rec.guid)
+                        for et in bp.extra_tools
+                    )
+                )
+                role_tag = "工具" if is_tool else "材料"
                 kind_tag = "修理" if bp.is_repair else ("拆解" if bp.is_salvage else "合成")
                 btn = make_button(
                     f"{target_rec.display_name} ({kind_tag}·{role_tag}) ↗",
@@ -845,6 +875,10 @@ class AssetDetailSheet(QWidget):
             sk = QLabel(f"技能：{bp.skill}" + (f" Lv.{bp.skill_level}" if bp.skill_level else ""))
             sk.setObjectName("statusPill")
             head.addWidget(sk)
+        if bp.requires_heat:
+            ht = QLabel("需热源/篝火")
+            ht.setObjectName("statusPill")
+            head.addWidget(ht)
         if bp.map_name:
             mp = QLabel(f"地图限制：{bp.map_name}")
             mp.setObjectName("statusPill")
@@ -872,16 +906,25 @@ class AssetDetailSheet(QWidget):
         else:
             mat_flow.addWidget(QLabel("（无消耗材料）"))
 
-        if bp.tool_id is not None or bp.tool_guid:
+        if bp.tool_id is not None or bp.tool_guid or bp.extra_tools:
             mat_flow.addWidget(QLabel("  工具："))
-            tlbl = self._catalog.item_label(bp.tool_id, bp.tool_guid)
-            crit = " [消耗]" if bp.tool_critical else ""
-            tbtn = make_button(
-                f"{tlbl}{crit}",
-                lambda _c=False, iid=bp.tool_id, g=bp.tool_guid: self._jump_to_item_ref(iid, g),
-                variant="subtle",
-            )
-            mat_flow.addWidget(tbtn)
+            if bp.tool_id is not None or bp.tool_guid:
+                tlbl = self._catalog.item_label(bp.tool_id, bp.tool_guid)
+                crit = " [消耗]" if bp.tool_critical else ""
+                tbtn = make_button(
+                    f"{tlbl}{crit}",
+                    lambda _c=False, iid=bp.tool_id, g=bp.tool_guid: self._jump_to_item_ref(iid, g),
+                    variant="subtle",
+                )
+                mat_flow.addWidget(tbtn)
+            for et in bp.extra_tools:
+                etlbl = self._catalog.item_label(et.item_id, et.item_guid)
+                etbtn = make_button(
+                    etlbl,
+                    lambda _c=False, iid=et.item_id, g=et.item_guid: self._jump_to_item_ref(iid, g),
+                    variant="subtle",
+                )
+                mat_flow.addWidget(etbtn)
         vbox.addWidget(mat_wrap)
 
         # Outputs flow

@@ -214,7 +214,7 @@ class SettingsPage(QWidget):
         self.preview_3d_check.setChecked(_read_bool_setting(self._settings, "prefs/preview_3d", True))
         self.preview_3d_check.toggled.connect(self._on_preview_toggled)
 
-        self.preview_icons_check = QCheckBox("启用 2D 图标预览与自动保存（离屏渲染透明底 2D 图标，按创意工坊 ID / 原版分类保存）")
+        self.preview_icons_check = QCheckBox("启用 2D 图标预览与后台自动流式生成（离屏渲染透明底 2D 图标，按 GUID 命名保存）")
         self.preview_icons_check.setChecked(_read_bool_setting(self._settings, "prefs/preview_icons", True))
         self.preview_icons_check.toggled.connect(self._on_preview_toggled)
 
@@ -239,7 +239,7 @@ class SettingsPage(QWidget):
         form = QFormLayout()
         form.setSpacing(8)
         self.icons_path_input = QLineEdit()
-        self.icons_path_input.setPlaceholderText(r"默认保存在程序同级 Icons 目录（自动按 创意工坊ID / 原版 分文件夹存放）")
+        self.icons_path_input.setPlaceholderText(r"默认自动新建在程序同级 Icons 目录（按 GUID 扁平命名，不冲突）")
         self.icons_path_input.textChanged.connect(self._on_icons_path_edited)
 
         icons_row = QHBoxLayout()
@@ -247,6 +247,7 @@ class SettingsPage(QWidget):
         icons_row.setSpacing(6)
         icons_row.addWidget(self.icons_path_input, 1)
         icons_row.addWidget(make_button("选择保存目录…", self._browse_icons_path))
+        icons_row.addWidget(make_button("恢复默认", self._reset_icons_path, variant="subtle"))
         icons_row.addWidget(make_button("打开", lambda: self._open_dir(self.icons_path_input.text()), variant="subtle"))
         icons_wrap = QWidget()
         icons_wrap.setLayout(icons_row)
@@ -665,10 +666,19 @@ class SettingsPage(QWidget):
         else:
             if not saved_icons:
                 default_icons = self._app_base_dir() / "Icons"
+                try:
+                    default_icons.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
                 self.icons_path_input.blockSignals(True)
                 self.icons_path_input.setText(str(default_icons))
                 self.icons_path_input.blockSignals(False)
                 self._settings.setValue("paths/icons_dir", str(default_icons))
+            else:
+                try:
+                    Path(saved_icons).mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
             self._refresh_path_status()
 
     def auto_detect_paths(self, *, notify: bool = True) -> None:
@@ -681,7 +691,12 @@ class SettingsPage(QWidget):
         if detected.workshop_path is not None:
             self.workshop_path_input.setText(str(detected.workshop_path))
         if not self.icons_path_input.text().strip():
-            self.icons_path_input.setText(str(self._app_base_dir() / "Icons"))
+            default_icons = self._app_base_dir() / "Icons"
+            try:
+                default_icons.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            self.icons_path_input.setText(str(default_icons))
         self.game_path_input.blockSignals(False)
         self.workshop_path_input.blockSignals(False)
         self.icons_path_input.blockSignals(False)
@@ -715,11 +730,20 @@ class SettingsPage(QWidget):
         start_dir = self.icons_path_input.text().strip() or str(self._app_base_dir())
         selected = QFileDialog.getExistingDirectory(
             self,
-            "选择 2D 图标保存目录（将按创意工坊 ID / 原版自动分类）",
+            "选择 2D 图标保存目录（图标将按 GUID 扁平命名保存）",
             start_dir,
         )
         if selected:
             self.icons_path_input.setText(selected)
+
+    def _reset_icons_path(self) -> None:
+        default_icons = self._app_base_dir() / "Icons"
+        try:
+            default_icons.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        self.icons_path_input.setText(str(default_icons))
+        self.notify_requested.emit(f"图标保存目录已恢复为程序同级目录：{default_icons}", "info")
 
     def _clear_paths(self) -> None:
         self.game_path_input.clear()

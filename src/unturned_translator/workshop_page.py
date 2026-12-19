@@ -40,7 +40,6 @@ from .core.excel import (
     export_entries_to_xlsx,
     plan_xlsx_import,
 )
-from .core.map_locations import MapNodeFileInfo, find_map_node_files
 from .core.workshop import (
     SchineseExportCollection,
     TranslationStatus,
@@ -250,15 +249,14 @@ class SchinesePackExportDialog(QDialog):
         self._checked_entries = checked_entries
         self._visible_entries = visible_entries
         self._status_by_source = {entry.source: entry.status for entry in all_entries}
-        self.map_node_files: list[MapNodeFileInfo] = find_map_node_files(self._root)
         self.collection: SchineseExportCollection | None = None
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
 
         hint = QLabel(
-            "仅提取 Schinese.dat 文件并严格保持原目录结构（不复制 English.dat、贴图或模型等资产），"
-            "便于发布精简的手动覆盖汉化包。"
+            "仅提取 Schinese.dat 文件并严格保持原目录结构（不复制 English.dat、贴图、模型或 Level.hierarchy 等地图结构文件），"
+            "自动包含地图根目录 Schinese.dat 中的地名汉化，不影响联机文件校验，便于发布精简的手动覆盖汉化包。"
         )
         hint.setWordWrap(True)
 
@@ -321,30 +319,6 @@ class SchinesePackExportDialog(QDialog):
         opt_layout.addWidget(self.wrap_root_check)
         opt_layout.addWidget(self.overwrite_check)
 
-        # Optional detected map location node files (default unchecked, with multiplayer hash warning)
-        self.map_nodes_card = make_card("reviewCard")
-        map_nodes_layout = QVBoxLayout(self.map_nodes_card)
-        map_nodes_layout.setContentsMargins(10, 8, 10, 8)
-        map_nodes_layout.setSpacing(4)
-        node_names = "、".join(mf.relative_path.as_posix() for mf in self.map_node_files[:3])
-        if len(self.map_node_files) > 3:
-            node_names += f" 等 {len(self.map_node_files)} 个文件"
-        self.include_map_nodes_check = QCheckBox(
-            f"检测到地图地名节点文件（{node_names}），是否附带导出地图节点汉化？"
-        )
-        self.include_map_nodes_check.setChecked(False)
-        self.map_nodes_warning = QLabel(
-            "⚠️ 联机校验提示：附带导出 Level.hierarchy / Environment/Nodes.dat 后，覆盖到原版地图会改变地图校验值（Hash），"
-            "可能导致无法加入未修改的原版联机服务器！仅建议用于单人游玩、自建服或独立汉化地图发布。"
-        )
-        self.map_nodes_warning.setWordWrap(True)
-        self.map_nodes_warning.setStyleSheet("color: #b45309; font-size: 12px;")
-        map_nodes_layout.addWidget(self.include_map_nodes_check)
-        map_nodes_layout.addWidget(self.map_nodes_warning)
-        self.map_nodes_card.setHidden(not self.map_node_files)
-        if self.map_node_files:
-            self.resize(600, 600)
-
         # Live preview
         self.summary_label = QLabel("")
         self.summary_label.setObjectName("statusPill")
@@ -371,14 +345,12 @@ class SchinesePackExportDialog(QDialog):
             self.mode_folder.toggled,
             self.mode_zip.toggled,
             self.wrap_root_check.toggled,
-            self.include_map_nodes_check.toggled,
         ):
             signal_source.connect(self._refresh_preview)
 
         layout.addWidget(hint)
         layout.addWidget(scope_box)
         layout.addWidget(opt_box)
-        layout.addWidget(self.map_nodes_card)
         layout.addWidget(self.summary_label)
         layout.addWidget(self.preview, 1)
         layout.addWidget(self.buttons)
@@ -392,11 +364,6 @@ class SchinesePackExportDialog(QDialog):
 
     def overwrite_existing(self) -> bool:
         return self.overwrite_check.isChecked()
-
-    def selected_map_node_files(self) -> list[MapNodeFileInfo]:
-        if self.map_node_files and self.include_map_nodes_check.isChecked():
-            return list(self.map_node_files)
-        return []
 
     def _refresh_preview(self) -> None:
         is_entry_scope = self.radio_checked.isChecked() or self.radio_visible.isChecked()
@@ -447,10 +414,8 @@ class SchinesePackExportDialog(QDialog):
             return
 
         self.collection = collection
-        selected_map_nodes = self.selected_map_node_files()
         zh_count = len(collection.items)
-        map_count = len(selected_map_nodes)
-        total_bytes = collection.total_bytes + sum(mf.size_bytes for mf in selected_map_nodes)
+        total_bytes = collection.total_bytes
 
         extras: list[str] = []
         if collection.skipped_placeholders:
@@ -458,29 +423,19 @@ class SchinesePackExportDialog(QDialog):
         if collection.skipped_orphans:
             extras.append(f"已排除 {collection.skipped_orphans} 个独立中文文件")
         extra_note = f"（{'，'.join(extras)}）" if extras else ""
-        map_note = f" + {map_count} 个地图节点文件（⚠ 可能影响联机校验）" if map_count else ""
 
         root_name = self._root.name or "Schinese_Pack"
         prefix = f"{root_name}/" if self.wrap_with_root_name() else ""
         dest_tag = "<压缩包内>/" if self.selected_mode() == "zip" else "<目标目录>/"
-        if collection.items:
-            sample_rel = collection.items[0].relative_path.as_posix()
-        elif selected_map_nodes:
-            sample_rel = selected_map_nodes[0].relative_path.as_posix()
-        else:
-            sample_rel = ".../Schinese.dat"
+        sample_rel = collection.items[0].relative_path.as_posix() if collection.items else ".../Schinese.dat"
         self.summary_label.setText(
-            f"预计导出 {zh_count} 个 Schinese.dat{map_note}，总体积约 {_format_bytes(total_bytes)}{extra_note}\n"
+            f"预计导出 {zh_count} 个 Schinese.dat，总体积约 {_format_bytes(total_bytes)}{extra_note}\n"
             f"结构示例：{dest_tag}{prefix}{sample_rel}"
         )
 
         lines: list[str] = []
-        for mf in selected_map_nodes:
-            lines.append(
-                f"{prefix}{mf.relative_path.as_posix()}  [地图节点·{mf.location_count}处地名·影响联机校验]"
-            )
-        remaining_preview = max(0, 80 - len(lines))
-        for item in collection.items[:remaining_preview]:
+        preview_limit = 80
+        for item in collection.items[:preview_limit]:
             tags: list[str] = []
             if item.is_orphan:
                 tags.append("独立")
@@ -488,10 +443,10 @@ class SchinesePackExportDialog(QDialog):
                 tags.append("仅英文占位")
             suffix = f"  [{' / '.join(tags)}]" if tags else ""
             lines.append(f"{prefix}{item.relative_path.as_posix()}{suffix}")
-        if zh_count > remaining_preview:
-            lines.append(f"... 其余 {zh_count - remaining_preview} 个 Schinese.dat 文件")
+        if zh_count > preview_limit:
+            lines.append(f"... 其余 {zh_count - preview_limit} 个 Schinese.dat 文件")
         self.preview.setPlainText("\n".join(lines) if lines else "当前范围内没有符合条件的导出文件。")
-        self.ok_button.setEnabled((zh_count + map_count) > 0)
+        self.ok_button.setEnabled(zh_count > 0)
 
 
 class ClearChineseDialog(QDialog):
@@ -1202,8 +1157,7 @@ class WorkshopPage(QWidget):
         )
         if dialog.exec() != QDialog.DialogCode.Accepted or dialog.collection is None:
             return
-        selected_map_nodes = dialog.selected_map_node_files()
-        if not dialog.collection.items and not selected_map_nodes:
+        if not dialog.collection.items:
             return
 
         mode = dialog.selected_mode()
@@ -1227,7 +1181,6 @@ class WorkshopPage(QWidget):
                 self._root,
                 dialog.collection.items,
                 destination,
-                extra_map_files=selected_map_nodes,
                 mode=mode,
                 wrap_with_root_name=dialog.wrap_with_root_name(),
                 overwrite=overwrite,
@@ -1236,15 +1189,10 @@ class WorkshopPage(QWidget):
             QMessageBox.warning(self, "导出失败", str(exc))
             return
 
-        map_suffix = (
-            f"\n⚠️ 其中附带了 {result.map_node_count} 个地图节点文件，覆盖到原版地图可能影响联机校验（Hash）。"
-            if result.map_node_count
-            else ""
-        )
         if mode == "zip":
             summary = (
                 f"已打包导出 {result.exported_count} 个文件（原文件总计 {_format_bytes(result.total_bytes)}），"
-                f"压缩包大小 {_format_bytes(result.output_path.stat().st_size)}：\n{result.output_path}{map_suffix}"
+                f"压缩包大小 {_format_bytes(result.output_path.stat().st_size)}：\n{result.output_path}"
             )
             open_target = result.output_path.parent
         else:
@@ -1255,7 +1203,7 @@ class WorkshopPage(QWidget):
                 parts.append(f"跳过已存在 {result.skipped_existing_count} 个")
             summary = (
                 f"已导出 {result.exported_count} 个文件（{'，'.join(parts)}，"
-                f"总计 {_format_bytes(result.total_bytes)}）到：\n{result.output_path}{map_suffix}"
+                f"总计 {_format_bytes(result.total_bytes)}）到：\n{result.output_path}"
             )
             open_target = result.output_path
 

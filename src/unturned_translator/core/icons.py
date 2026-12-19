@@ -1,13 +1,17 @@
-"""Categorized 2D item icon storage, Workshop-ID classification, and lookup."""
+"""Flat GUID-based 2D item icon storage, fast indexing, and legacy fallback lookup."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from pathlib import Path
 
 
 _ID_LINE = re.compile(rb"(?m)^ID[ \t]+([0-9]+)(?:[ \t]|\r?$)")
+_GUID_LINE = re.compile(rb"(?mi)^GUID[ \t]+([0-9a-fA-F\-]{32,38})(?:[ \t]|\r?$)")
+_GUID_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
+_GUID_PNG_RE = re.compile(r"^([0-9a-f]{32})\.png$", re.IGNORECASE)
 _ICON_NAME = re.compile(r"_([0-9]+)\.(?:png|jpg|jpeg)$", re.IGNORECASE)
 _WORKSHOP_ID_RE = re.compile(r"^[0-9]{6,12}$")
 _SAFE_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -20,6 +24,14 @@ def sanitize_path_segment(name: str, fallback: str = "未分类") -> str:
     return cleaned or fallback
 
 
+def normalize_guid(guid: str | None) -> str:
+    """Normalize an Unturned GUID to 32 lowercase hex characters, or '' if invalid."""
+    if not guid:
+        return ""
+    cleaned = guid.strip().strip("{}").replace("-", "").lower()
+    return cleaned if _GUID_HEX_RE.match(cleaned) else ""
+
+
 def item_id_for_localization(english_path: Path) -> int | None:
     """Find an item ID in a sibling asset DAT, leaving all files untouched."""
     english_path = Path(english_path)
@@ -27,9 +39,39 @@ def item_id_for_localization(english_path: Path) -> int | None:
     for candidate in english_path.parent.glob("*.dat"):
         if candidate.name.lower() in {"english.dat", "schinese.dat"}:
             continue
-        for match in _ID_LINE.finditer(candidate.read_bytes()):
+        try:
+            raw = candidate.read_bytes()
+        except OSError:
+            continue
+        for match in _ID_LINE.finditer(raw):
             ids.add(int(match.group(1)))
     return next(iter(ids)) if len(ids) == 1 else None
+
+
+def item_guid_for_localization(english_path: Path) -> str:
+    """Find a normalized 32-hex GUID in a sibling asset DAT, leaving all files untouched."""
+    english_path = Path(english_path)
+    folder = english_path.parent
+    candidates = [folder / f"{folder.name}.dat", folder / "Asset.dat"]
+    try:
+        for child in folder.glob("*.dat"):
+            if child.name.lower() not in {"english.dat", "schinese.dat"} and child not in candidates:
+                candidates.append(child)
+    except OSError:
+        pass
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            raw = candidate.read_bytes()
+        except OSError:
+            continue
+        match = _GUID_LINE.search(raw)
+        if match is not None:
+            norm = normalize_guid(match.group(1).decode("ascii", errors="ignore"))
+            if norm:
+                return norm
+    return ""
 
 
 def detect_icon_category(
@@ -39,7 +81,7 @@ def detect_icon_category(
     workshop_root: Path | None = None,
     origin: str = "",
 ) -> str:
-    """Classify an asset path into a Workshop ID folder, '原版' for vanilla, or local mod/map name."""
+    """Classify an asset path into a Workshop ID label, '原版' for vanilla, or local mod/map name."""
     if origin == "vanilla":
         return VANILLA_CATEGORY
 
@@ -48,7 +90,6 @@ def detect_icon_category(
     except OSError:
         resolved = Path(asset_path)
 
-    # 1. Check configured Steam Workshop root (<workshop_root>/<WorkshopID>/...)
     if workshop_root is not None:
         try:
             ws_res = Path(workshop_root).resolve()
@@ -58,7 +99,6 @@ def detect_icon_category(
         except (OSError, ValueError):
             pass
 
-    # 2. Check standard Steam Workshop layout (.../workshop/content/304930/<WorkshopID>/...)
     parts = resolved.parts
     lower_parts = [p.lower() for p in parts]
     for idx in range(len(lower_parts) - 3):
@@ -70,7 +110,6 @@ def detect_icon_category(
         ):
             return parts[idx + 3]
 
-    # 3. Check configured Unturned game installation root
     if game_root is not None:
         try:
             gp_res = Path(game_root).resolve()
@@ -84,7 +123,6 @@ def detect_icon_category(
         except (OSError, ValueError):
             pass
 
-    # 4. Walk ancestors for a numeric Workshop ID folder (e.g. copied 2483365750 folder)
     cur = resolved if resolved.is_dir() else resolved.parent
     for _ in range(10):
         if _WORKSHOP_ID_RE.match(cur.name):
@@ -93,7 +131,6 @@ def detect_icon_category(
             break
         cur = cur.parent
 
-    # 5. Check standard Unturned game layout even when game_root wasn't configured
     for idx in range(len(lower_parts) - 1):
         if lower_parts[idx] == "unturned":
             nxt = lower_parts[idx + 1]
@@ -102,7 +139,6 @@ def detect_icon_category(
             if nxt == "maps" and idx + 2 < len(parts):
                 return sanitize_path_segment(parts[idx + 2])
 
-    # 6. Fallback: parent directory of 'Bundles' (e.g. 样本/Kuwait/Bundles/... -> 'Kuwait')
     for idx in range(len(lower_parts) - 1, 0, -1):
         if lower_parts[idx] == "bundles":
             parent_name = parts[idx - 1]
@@ -117,18 +153,46 @@ def detect_icon_category(
 def icon_save_path(
     icons_root: Path,
     *,
-    category: str,
-    asset_folder_name: str,
-    asset_id: int | None,
+    asset_guid: str | None = None,
+    asset_folder_name: str = "",
+    asset_id: int | None = None,
+    asset_path: Path | None = None,
+    category: str = "",
 ) -> Path:
-    """Build categorized output path: <icons_root>/<category>/<FolderName>_<ID>.png."""
-    safe_cat = sanitize_path_segment(category)
+    """Build flat GUID-based output path: ``<icons_root>/<guid>.png``.
+
+    For rare legacy assets lacking a GUID in their ``.dat`` file, falls back to a
+    deterministic collision-free filename directly inside ``icons_root``.
+    """
+    norm_guid = normalize_guid(asset_guid)
+    if norm_guid:
+        return Path(icons_root) / f"{norm_guid}.png"
+
     safe_stem = sanitize_path_segment(asset_folder_name, fallback="Asset")
-    if asset_id is not None and asset_id > 0:
-        filename = f"{safe_stem}_{asset_id}.png"
-    else:
-        filename = f"{safe_stem}.png"
-    return Path(icons_root) / safe_cat / filename
+    id_part = f"_{asset_id}" if (asset_id is not None and asset_id > 0) else ""
+    seed_parts = [category or "", safe_stem, str(asset_id or 0)]
+    if asset_path is not None:
+        seed_parts.append(str(asset_path).casefold())
+    short_hash = hashlib.sha1("|".join(seed_parts).encode("utf-8")).hexdigest()[:8]
+    return Path(icons_root) / f"noguid_{safe_stem}{id_part}_{short_hash}.png"
+
+
+def index_icons_by_guid(folder: Path) -> dict[str, Path]:
+    """Fast O(N) scan indexing flat ``<32-hex-guid>.png`` files in ``folder``."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return {}
+    by_guid: dict[str, Path] = {}
+    try:
+        for entry in os.scandir(folder):
+            if not entry.is_file():
+                continue
+            m = _GUID_PNG_RE.match(entry.name)
+            if m is not None:
+                by_guid[m.group(1).lower()] = Path(entry.path)
+    except OSError:
+        return {}
+    return by_guid
 
 
 def _scan_flat_dir(directory: Path) -> dict[int, Path]:
@@ -157,10 +221,7 @@ def _scan_flat_dir(directory: Path) -> dict[int, Path]:
 
 
 def index_icons_categorized(folder: Path) -> tuple[dict[tuple[str, int], Path], dict[int, Path]]:
-    """Index icons in both categorized subdirectories (<folder>/<category>/*.png) and root (<folder>/*.png).
-
-    Returns (by_category_and_id, flat_fallback_by_id).
-    """
+    """Legacy ID-based icon index (supports existing root and 1-level subdir ``<Name>_<ID>.png``)."""
     folder = Path(folder)
     if not folder.is_dir():
         return {}, {}
@@ -168,7 +229,6 @@ def index_icons_categorized(folder: Path) -> tuple[dict[tuple[str, int], Path], 
     by_cat: dict[tuple[str, int], Path] = {}
     flat = _scan_flat_dir(folder)
 
-    # Also scan 1-level category subdirectories (e.g. 原版/, 2483365750/, Kuwait/)
     cat_dirs: list[Path] = []
     try:
         for entry in os.scandir(folder):
@@ -177,7 +237,6 @@ def index_icons_categorized(folder: Path) -> tuple[dict[tuple[str, int], Path], 
     except OSError:
         cat_dirs = []
 
-    # Process 原版 first so flat fallback prefers vanilla when a root file is absent
     cat_dirs.sort(key=lambda p: (0 if p.name == VANILLA_CATEGORY else 1, p.name.casefold()))
     sub_candidates: dict[int, list[Path]] = {}
     for subdir in cat_dirs:
@@ -195,7 +254,7 @@ def index_icons_categorized(folder: Path) -> tuple[dict[tuple[str, int], Path], 
 
 
 def index_icons(folder: Path, *, preferred_category: str | None = None) -> dict[int, Path]:
-    """Index unique numeric filename suffixes (supports both root PNGs and categorized subdirs)."""
+    """Index unique numeric filename suffixes (legacy compatibility helper)."""
     folder = Path(folder)
     if not folder.is_dir():
         raise ValueError(f"图片文件夹不存在：{folder}")
@@ -213,23 +272,40 @@ def index_icons(folder: Path, *, preferred_category: str | None = None) -> dict[
 def find_icon_for_asset(
     icons_root: Path,
     *,
-    category: str,
-    asset_folder_name: str,
-    asset_id: int | None,
+    asset_guid: str | None = None,
+    category: str = "",
+    asset_folder_name: str = "",
+    asset_id: int | None = None,
+    asset_path: Path | None = None,
+    by_guid: dict[str, Path] | None = None,
     by_cat: dict[tuple[str, int], Path] | None = None,
     flat: dict[int, Path] | None = None,
 ) -> Path | None:
-    """Resolve an icon path for a specific asset, checking exact categorized path first."""
-    exact = icon_save_path(
-        icons_root,
-        category=category,
-        asset_folder_name=asset_folder_name,
-        asset_id=asset_id,
-    )
-    if exact.is_file():
-        return exact
+    """Resolve an icon path for a specific asset: flat GUID PNG first, then no-GUID / legacy fallback."""
+    norm_guid = normalize_guid(asset_guid)
+    if norm_guid:
+        if by_guid is not None:
+            hit = by_guid.get(norm_guid)
+            if hit is not None:
+                return hit
+        exact = Path(icons_root) / f"{norm_guid}.png"
+        if exact.is_file():
+            return exact
+    else:
+        noguid_path = icon_save_path(
+            icons_root,
+            asset_guid="",
+            asset_folder_name=asset_folder_name,
+            asset_id=asset_id,
+            asset_path=asset_path,
+            category=category,
+        )
+        if noguid_path.is_file():
+            return noguid_path
+
+    # Backwards-compatible fallback to any legacy <Name>_<ID>.png files
     if asset_id is not None and asset_id > 0:
-        if by_cat is not None:
+        if by_cat is not None and category:
             hit = by_cat.get((category, asset_id))
             if hit is not None and hit.is_file():
                 return hit
@@ -241,27 +317,25 @@ def find_icon_for_asset(
 
 
 def count_saved_icons(folder: Path) -> tuple[int, int]:
-    """Return (total_png_count, category_dir_count) for a configured Icons save directory."""
+    """Return (total_png_count, guid_png_count) for a configured Icons save directory."""
     folder = Path(folder)
     if not folder.is_dir():
         return 0, 0
     total = 0
-    cats = 0
+    guid_cnt = 0
     try:
         for entry in os.scandir(folder):
             if entry.is_file() and entry.name.lower().endswith(".png"):
                 total += 1
+                if _GUID_PNG_RE.match(entry.name):
+                    guid_cnt += 1
             elif entry.is_dir():
-                sub_cnt = 0
                 try:
                     for sub in os.scandir(entry.path):
                         if sub.is_file() and sub.name.lower().endswith(".png"):
-                            sub_cnt += 1
+                            total += 1
                 except OSError:
-                    sub_cnt = 0
-                if sub_cnt > 0:
-                    cats += 1
-                    total += sub_cnt
+                    pass
     except OSError:
         return 0, 0
-    return total, cats
+    return total, guid_cnt

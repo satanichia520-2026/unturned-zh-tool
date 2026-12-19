@@ -37,14 +37,17 @@ from .core.icons import (
     detect_icon_category,
     find_icon_for_asset,
     icon_save_path,
+    index_icons_by_guid,
     index_icons_categorized,
+    item_guid_for_localization,
     item_id_for_localization,
+    normalize_guid,
 )
 from .core.key_comparison import KeyChange, KeyDifference, compare_keys
 from .core.steam import default_icons_save_dir
 from .core.unity_assets import resolve_asset_preview
 from .core.workshop import scan_workshop_entries
-from .icon_renderer import get_shared_icon_renderer
+from .icon_renderer import get_shared_icon_renderer, prepare_icon_render
 from .model_viewer import Model3DPreviewPanel
 from .ui_style import FlowLayout, make_button, make_card, theme_brush
 
@@ -111,6 +114,7 @@ class ManualPage(QWidget):
         self._icon_cache_dir: str = ""
         self._icon_cache: dict[int, Path] = {}
         self._icon_cache_by_cat: dict[tuple[str, int], Path] = {}
+        self._icon_cache_by_guid: dict[str, Path] = {}
         self._preferred_preview_tab = "3d"  # "3d" | "2d"
 
         # Collapsible path card (Icons path moved to Settings page)
@@ -420,7 +424,7 @@ class ManualPage(QWidget):
         if configured:
             return configured
         base_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path.cwd()
-        return str(default_icons_save_dir(app_dir=base_dir))
+        return str(default_icons_save_dir(app_dir=base_dir, create=True))
 
     def _switch_preview_tab(self, tab: str) -> None:
         self._preferred_preview_tab = "2d" if tab == "2d" else "3d"
@@ -441,6 +445,7 @@ class ManualPage(QWidget):
         self._icon_cache_dir = ""
         self._icon_cache = {}
         self._icon_cache_by_cat = {}
+        self._icon_cache_by_guid = {}
 
         if not en_3d and not en_2d:
             self.right_card.setHidden(True)
@@ -672,6 +677,7 @@ class ManualPage(QWidget):
         en_3d = self._read_bool_pref("prefs/preview_3d", True)
         en_2d = self._read_bool_pref("prefs/preview_icons", True)
         item_id = item_id_for_localization(source)
+        item_guid = item_guid_for_localization(source)
         self.item_id_label.setText(f"物品 ID：{item_id}" if item_id is not None else "物品 ID：未关联")
 
         game_dir_text = str(self._settings.value("paths/unturned_game", "")).strip()
@@ -680,7 +686,7 @@ class ManualPage(QWidget):
         ws_root = Path(ws_dir_text) if ws_dir_text else None
         category = detect_icon_category(source, game_root=game_root, workshop_root=ws_root)
 
-        # 1. 2D Icons preview (check categorized save dir first, auto-render on miss)
+        # 1. 2D Icons preview (check flat GUID save dir first, auto-render on miss)
         self.image.set_source_pixmap(QPixmap())
         self.image.setToolTip("")
         icons_dir = self._configured_icons_dir()
@@ -689,15 +695,20 @@ class ManualPage(QWidget):
             icons_root = Path(icons_dir)
             if icons_dir != self._icon_cache_dir:
                 if icons_root.is_dir():
+                    self._icon_cache_by_guid = index_icons_by_guid(icons_root)
                     self._icon_cache_by_cat, self._icon_cache = index_icons_categorized(icons_root)
                 else:
+                    self._icon_cache_by_guid = {}
                     self._icon_cache_by_cat, self._icon_cache = {}, {}
                 self._icon_cache_dir = icons_dir
             icon_path = find_icon_for_asset(
                 icons_root,
+                asset_guid=item_guid,
                 category=category,
                 asset_folder_name=source.parent.name,
                 asset_id=item_id,
+                asset_path=source.parent,
+                by_guid=self._icon_cache_by_guid,
                 by_cat=self._icon_cache_by_cat,
                 flat=self._icon_cache,
             )
@@ -705,7 +716,7 @@ class ManualPage(QWidget):
                 pixmap = QPixmap(str(icon_path))
                 if not pixmap.isNull():
                     self.image.set_source_pixmap(pixmap)
-                    self.image.setToolTip(f"{icon_path}\n分类：{category}")
+                    self.image.setToolTip(str(icon_path))
                     found_2d = True
 
         # 2. 3D Asset preview (and automatic offline 2D icon rendering when 2D icon is missing)
@@ -726,28 +737,36 @@ class ManualPage(QWidget):
                 return
 
             def _work(_progress_cb, _cancel_check):
-                return resolve_asset_preview(source, game_root=game_root)
+                data = resolve_asset_preview(source, game_root=game_root)
+                prepared = prepare_icon_render(data) if (need_render_2d and data is not None) else None
+                return data, prepared
 
-            def _done(asset_data) -> None:
+            def _done(payload) -> None:
                 if req_id != self._asset_request_seq:
                     return
+                asset_data, prepared = payload
                 if en_3d:
                     self.model_viewer.set_asset(asset_data)
-                if need_render_2d and asset_data is not None and icons_dir:
+                if need_render_2d and prepared is not None and icons_dir:
                     dest = icon_save_path(
                         Path(icons_dir),
-                        category=category,
+                        asset_guid=item_guid,
                         asset_folder_name=source.parent.name,
                         asset_id=item_id,
+                        asset_path=source.parent,
+                        category=category,
                     )
-                    saved = get_shared_icon_renderer().render_and_save(asset_data, dest)
-                    if saved is not None and saved.is_file():
-                        pix = QPixmap(str(saved))
+                    img = get_shared_icon_renderer().render_prepared_and_queue_save(prepared, dest)
+                    if img is not None and not img.isNull():
+                        pix = QPixmap.fromImage(img)
                         if not pix.isNull():
                             self.image.set_source_pixmap(pix)
-                            self.image.setToolTip(f"{saved}\n分类：{category}（离线自动生成）")
+                            self.image.setToolTip(f"{dest}（离线自动生成）")
+                        norm_guid = normalize_guid(item_guid)
+                        if norm_guid:
+                            self._icon_cache_by_guid[norm_guid] = dest
                         if item_id is not None and item_id > 0:
-                            self._icon_cache_by_cat[(category, item_id)] = saved
+                            self._icon_cache_by_cat[(category, item_id)] = dest
                         self.icons_saved.emit()
 
             def _fail(msg: str) -> None:

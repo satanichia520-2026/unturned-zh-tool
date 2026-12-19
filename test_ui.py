@@ -253,30 +253,27 @@ class WorkflowUiTests(unittest.TestCase):
             dialog.mode_zip.setChecked(True)
             self.assertEqual(dialog.selected_mode(), "zip")
             self.assertFalse(dialog.overwrite_check.isEnabled())
-            # No map nodes in plain asset pack -> map_nodes_card stays hidden
-            self.assertTrue(dialog.map_nodes_card.isHidden())
-            self.assertEqual(dialog.selected_map_node_files(), [])
 
             dialog.close()
             batch.close()
 
-    def test_map_locations_page_and_pack_export_map_node_warning(self):
+    def test_map_locations_page_schinese_save_and_pack_export(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             map_dir = root / "SampleMap"
             (map_dir / "Bundles" / "Gun").mkdir(parents=True)
             (map_dir / "Level.dat").write_bytes(bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0]))  # Medium 2048 (+-1024)
-            (map_dir / "Level.hierarchy").write_text(
+            hierarchy_text = (
                 '"Available_Instance_ID" "5"\n"Items"\n[\n'
                 '\t{\n\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\n\t\t"Instance_ID" "1"\n'
                 '\t\t"Item"\n\t\t{\n\t\t\t"Position" { "X" "100" "Y" "20" "Z" "-200" }\n'
-                '\t\t\t"LocationName" "Town"\n\t\t\t"IsVisibleOnMap" "true"\n\t\t}\n\t}\n'
+                '\t\t\t"LocationName" "Ghost Valley"\n\t\t\t"IsVisibleOnMap" "true"\n\t\t}\n\t}\n'
                 '\t{\n\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\n\t\t"Instance_ID" "2"\n'
                 '\t\t"Item"\n\t\t{\n\t\t\t"Position" { "X" "-2500" "Y" "20" "Z" "2500" }\n'
                 '\t\t\t"LocationName" "Out_Area"\n\t\t\t"IsVisibleOnMap" "true"\n\t\t}\n\t}\n'
-                ']\n',
-                encoding="utf-8",
+                ']\n'
             )
+            (map_dir / "Level.hierarchy").write_text(hierarchy_text, encoding="utf-8")
             (map_dir / "Bundles" / "Gun" / "English.dat").write_text("Name Gun\n", encoding="utf-8")
             (map_dir / "Bundles" / "Gun" / "Schinese.dat").write_text("Name 枪\n", encoding="utf-8")
 
@@ -287,18 +284,26 @@ class WorkflowUiTests(unittest.TestCase):
             self.assertTrue(page.wait_for_scan())
             self.assertEqual(page.table.rowCount(), 2)
             self.assertEqual(page.table.item(0, 0).text(), "主地图区域")
+            self.assertEqual(page.table.item(0, 1).text(), "Ghost_Valley")
+            self.assertEqual(page.table.item(0, 2).text(), "Ghost Valley")
+            self.assertEqual(page.table.item(0, 3).text(), "")
             self.assertEqual(page.table.item(1, 0).text(), "其他地名")
 
-            # Filter to main map only
-            page.category_filter.setCurrentIndex(page.category_filter.findData("main"))
+            # Filter to main map untranslated -> edit translation -> save to Schinese.dat
+            page.category_filter.setCurrentIndex(page.category_filter.findData("untranslated_main"))
             self.assertEqual(page.table.rowCount(), 1)
-            page.table.item(0, 3).setText("城镇")
+            page.table.item(0, 3).setText("幽灵谷")
             with patch.object(QMessageBox, "information"):
                 self.assertTrue(page.save_changes())
-            self.assertEqual(load_map_locations(map_dir).nodes[0].name, "城镇")
+
+            # Level.hierarchy remains untouched; Schinese.dat holds Ghost_Valley -> 幽灵谷
+            self.assertEqual((map_dir / "Level.hierarchy").read_text(encoding="utf-8"), hierarchy_text)
+            reloaded = load_map_locations(map_dir)
+            self.assertEqual(reloaded.nodes[0].name, "Ghost Valley")
+            self.assertEqual(reloaded.nodes[0].translated_name, "幽灵谷")
             page.close()
 
-            # Check SchinesePackExportDialog detects map node file, defaults unchecked, and warns on multiplayer hash
+            # Check SchinesePackExportDialog automatically includes map root Schinese.dat (no Level.hierarchy)
             batch = WorkshopPage(None, None, settings=settings)
             batch.workshop_path.setText(str(map_dir))
             batch.scan()
@@ -311,14 +316,10 @@ class WorkflowUiTests(unittest.TestCase):
                 visible_entries=batch._visible_entries,
                 all_entries=batch._all_entries,
             )
-            self.assertFalse(dialog.map_nodes_card.isHidden())
-            self.assertFalse(dialog.include_map_nodes_check.isChecked())
-            self.assertIn("联机", dialog.map_nodes_warning.text())
-            self.assertEqual(dialog.selected_map_node_files(), [])
-
-            dialog.include_map_nodes_check.setChecked(True)
-            self.assertEqual(len(dialog.selected_map_node_files()), 1)
-            self.assertIn("Level.hierarchy", dialog.preview.toPlainText())
+            rel_paths = [item.relative_path.as_posix() for item in dialog.collection.items]
+            self.assertIn("Schinese.dat", rel_paths)
+            self.assertIn("Bundles/Gun/Schinese.dat", rel_paths)
+            self.assertNotIn("Level.hierarchy", dialog.preview.toPlainText())
             dialog.close()
             batch.close()
 
@@ -487,6 +488,18 @@ class WorkflowUiTests(unittest.TestCase):
             ab.detail_sheet._open_in_manual()
             self.assertIs(win.tabs.currentWidget(), win.manual_page)
             self.assertEqual(win.manual_page._active_source, mod / "Items" / "Guns" / "Blaster" / "English.dat")
+
+            # Multi-root selection shows chip bar & scans multiple mods together
+            mod2 = root / "SecondMod" / "Bundles"
+            (mod2 / "Items" / "Supplies" / "Core").mkdir(parents=True)
+            (mod2 / "Items" / "Supplies" / "Core" / "Core.dat").write_text("Type Supply\nID 8801\n", encoding="utf-8")
+            (mod2 / "Items" / "Supplies" / "Core" / "English.dat").write_text("Name Power Core\n", encoding="utf-8")
+            ab.set_selected_roots([root / "MyMod", root / "SecondMod"])
+            self.assertFalse(ab.sources_chip_bar.isHidden())
+            ab.filter_drawer.only_bp_check.setChecked(False)
+            ab.scan()
+            self.assertTrue(ab.wait_for_scan())
+            self.assertEqual(ab.model.rowCount(), 3)
 
             win.close()
 

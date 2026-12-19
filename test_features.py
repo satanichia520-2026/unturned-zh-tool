@@ -472,71 +472,93 @@ class CoreFeatureTests(unittest.TestCase):
             nodes_buf.extend(struct.pack("<H", 1234))
             (map_dir / "Environment" / "Nodes.dat").write_bytes(bytes(nodes_buf))
 
-            # Plus one Schinese.dat to test combined pack export
+            # Existing map-level English.dat and Schinese.dat (with Description/Tip_0) + item Schinese.dat
+            (map_dir / "English.dat").write_text("Description Desert map.\nTip_0 Stay hydrated.\n", encoding="utf-8")
+            (map_dir / "Schinese.dat").write_text(
+                "Name 测试地图\nDescription 沙漠地图。\nTip_0 注意补水。\n", encoding="utf-8"
+            )
             (map_dir / "Bundles" / "ItemA" / "English.dat").write_text("Name Hat\n", encoding="utf-8")
             (map_dir / "Bundles" / "ItemA" / "Schinese.dat").write_text("Name 帽子\n", encoding="utf-8")
+
+            orig_hierarchy_bytes = (map_dir / "Level.hierarchy").read_bytes()
+            orig_nodes_bytes = (map_dir / "Environment" / "Nodes.dat").read_bytes()
 
             doc = load_map_locations(map_dir)
             self.assertEqual(doc.map_size.name, "Large")
             self.assertEqual(doc.main_count, 1)
             self.assertEqual(doc.other_count, 3)
             self.assertTrue(doc.nodes_dat_parsed)
+            self.assertTrue(doc.schinese_exists)
             by_name = {n.name: n for n in doc.nodes}
             self.assertEqual(by_name["Al Wafra"].category, LocationCategory.MAIN_MAP)
+            self.assertEqual(by_name["Al Wafra"].dat_key, "Al_Wafra")
+            self.assertEqual(by_name["Al Wafra"].translated_name, "")
             self.assertEqual(by_name["Secret Spot"].category, LocationCategory.OTHER)
             self.assertEqual(by_name["Final_Area"].category, LocationCategory.OTHER)
             self.assertEqual(by_name["Legacy_Only"].category, LocationCategory.OTHER)
 
-            # Excel export + roundtrip read
+            # Excel export + roundtrip read (keyed by Schinese.dat key)
             xlsx = root / "locs.xlsx"
             exported_n, _ = export_map_locations_to_xlsx(
                 doc, xlsx, current_edits={by_name["Al Wafra"].node_id: "瓦夫拉"}, only_main_map=True
             )
             self.assertEqual(exported_n, 1)
             imported = read_map_locations_from_xlsx(xlsx)
-            self.assertEqual(imported[by_name["Al Wafra"].node_id], "瓦夫拉")
+            self.assertEqual(imported["Al_Wafra"], "瓦夫拉")
 
-            # Save changes to Level.hierarchy + sync Nodes.dat
-            save_res = save_map_locations(doc, {by_name["Al Wafra"].node_id: "瓦夫拉"}, sync_nodes_dat=True)
+            # Save changes -> writes ONLY to <map_root>/Schinese.dat; Level.hierarchy & Nodes.dat untouched!
+            save_res = save_map_locations(doc, {by_name["Al Wafra"].node_id: "瓦夫拉"})
             self.assertEqual(save_res.updated_count, 1)
-            self.assertTrue(save_res.hierarchy_written)
-            self.assertTrue(save_res.nodes_dat_written)
-            self.assertTrue((map_dir / "Level.hierarchy.bak").is_file())
-            self.assertTrue((map_dir / "Environment" / "Nodes.dat.bak").is_file())
+            self.assertEqual(save_res.removed_count, 0)
+            self.assertFalse(save_res.created)
+            self.assertTrue((map_dir / "Schinese.dat.bak").is_file())
+            self.assertFalse((map_dir / "Level.hierarchy.bak").exists())
+            self.assertFalse((map_dir / "Environment" / "Nodes.dat.bak").exists())
+            self.assertEqual((map_dir / "Level.hierarchy").read_bytes(), orig_hierarchy_bytes)
+            self.assertEqual((map_dir / "Environment" / "Nodes.dat").read_bytes(), orig_nodes_bytes)
 
-            # Unrelated block and CRLF preserved in Level.hierarchy
-            raw_h = (map_dir / "Level.hierarchy").read_bytes()
-            self.assertIn(b'EffectVolume', raw_h)
-            self.assertIn(b'\r\n', raw_h)
+            # Existing Description/Tip_0/Name preserved alongside Al_Wafra
+            zh_doc = read_dat(map_dir / "Schinese.dat")
+            zh_map = zh_doc.by_key()
+            self.assertEqual(zh_map["name"].value, "测试地图")
+            self.assertEqual(zh_map["description"].value, "沙漠地图。")
+            self.assertEqual(zh_map["tip_0"].value, "注意补水。")
+            self.assertEqual(zh_map["al_wafra"].value, "瓦夫拉")
+
             reloaded = load_map_locations(map_dir)
-            self.assertEqual(reloaded.nodes[0].name, "瓦夫拉")
+            self.assertEqual(reloaded.nodes[0].name, "Al Wafra")
+            self.assertEqual(reloaded.nodes[0].translated_name, "瓦夫拉")
+            self.assertEqual(reloaded.main_translated_count, 1)
 
-            # find_map_node_files + export_schinese_pack with extra_map_files
-            map_files = find_map_node_files(map_dir)
-            self.assertEqual(sorted(f.relative_path.as_posix() for f in map_files), ["Environment/Nodes.dat", "Level.hierarchy"])
+            # Saving English.dat via manual page (save_schinese) preserves map location keys automatically
+            save_schinese(
+                map_dir / "English.dat",
+                {"description": "更新后的沙漠地图。", "tip_0": "记得带水。"},
+            )
+            zh_after_manual = read_dat(map_dir / "Schinese.dat").by_key()
+            self.assertEqual(zh_after_manual["description"].value, "更新后的沙漠地图。")
+            self.assertEqual(zh_after_manual["al_wafra"].value, "瓦夫拉")
 
+            # Pure Schinese pack export automatically includes map root Schinese.dat without Level.hierarchy
             col = collect_schinese_export_items(map_dir, scope="all")
             out_dir = root / "out_pack"
             exp_res = export_schinese_pack(
-                map_dir, col.items, out_dir, extra_map_files=map_files, mode="folder", wrap_with_root_name=True
+                map_dir, col.items, out_dir, mode="folder", wrap_with_root_name=True
             )
-            self.assertEqual(exp_res.exported_count, 3)
-            self.assertEqual(exp_res.map_node_count, 2)
-            self.assertTrue((out_dir / "TestMap" / "Level.hierarchy").is_file())
-            self.assertTrue((out_dir / "TestMap" / "Environment" / "Nodes.dat").is_file())
+            self.assertEqual(exp_res.exported_count, 2)
+            self.assertEqual(exp_res.map_node_count, 0)
+            self.assertTrue((out_dir / "TestMap" / "Schinese.dat").is_file())
             self.assertTrue((out_dir / "TestMap" / "Bundles" / "ItemA" / "Schinese.dat").is_file())
-            self.assertFalse((out_dir / "TestMap" / "Bundles" / "ItemA" / "English.dat").exists())
+            self.assertFalse((out_dir / "TestMap" / "Level.hierarchy").exists())
+            self.assertFalse((out_dir / "TestMap" / "Environment" / "Nodes.dat").exists())
 
-            # Reject arbitrary file passed via extra_map_files
-            bad_mf = MapNodeFileInfo(
-                source=map_dir / "Level.dat",
-                relative_path=Path("Level.dat"),
-                size_bytes=11,
-                kind="other",
-                location_count=1,
-            )
-            with self.assertRaisesRegex(ValueError, "附带地图节点仅允许"):
-                export_schinese_pack(map_dir, col.items, out_dir / "bad", extra_map_files=[bad_mf])
+            # Clearing translation removes Al_Wafra from Schinese.dat while preserving Description/Tip_0
+            clear_res = save_map_locations(reloaded, {by_name["Al Wafra"].node_id: ""})
+            self.assertEqual(clear_res.updated_count, 0)
+            self.assertEqual(clear_res.removed_count, 1)
+            zh_cleared = read_dat(map_dir / "Schinese.dat").by_key()
+            self.assertNotIn("al_wafra", zh_cleared)
+            self.assertEqual(zh_cleared["description"].value, "更新后的沙漠地图。")
 
     def test_steam_vdf_detection_and_path_validators_and_scan_cancel(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -575,12 +597,12 @@ class CoreFeatureTests(unittest.TestCase):
             self.assertTrue(wv.valid)
             self.assertEqual(wv.item_count, 2)
 
-            # Auto-detect Extras/Icons inside Unturned game dir
-            icons_dir = detected.game_path / "Extras" / "Icons"
-            icons_dir.mkdir(parents=True)
-            (icons_dir / "5124_0.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-            found_icons = detect_icons_path(detected.game_path)
-            self.assertEqual(found_icons, icons_dir)
+            # Default Icons directory resolves to sibling app_dir/Icons
+            app_dir = root / "AppDir"
+            found_icons = detect_icons_path(detected.game_path, app_dir=app_dir)
+            self.assertEqual(found_icons, app_dir / "Icons")
+            found_icons.mkdir(parents=True)
+            (found_icons / "0123456789abcdef0123456789abcdef.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             iv = validate_icons_path(str(found_icons))
             self.assertTrue(iv.valid)
             self.assertEqual(iv.item_count, 1)
@@ -693,15 +715,17 @@ class CoreFeatureTests(unittest.TestCase):
             self.assertIn("<br>", html_desc)
             self.assertIn("&lt;script&gt;", html_desc)
 
-    def test_icon_category_classification_and_collision_safe_lookup(self):
+    def test_icon_guid_flat_storage_and_collision_safe_lookup(self):
         from unturned_translator.core.icons import (
             VANILLA_CATEGORY,
             count_saved_icons,
             detect_icon_category,
             find_icon_for_asset,
             icon_save_path,
-            index_icons_categorized,
+            index_icons_by_guid,
+            item_guid_for_localization,
         )
+        from unturned_translator.core.steam import default_icons_save_dir
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -709,47 +733,48 @@ class CoreFeatureTests(unittest.TestCase):
             ws = root / "Steam" / "steamapps" / "workshop" / "content" / "304930"
             vanilla_item = game / "Bundles" / "Items" / "Guns" / "Eaglefire" / "English.dat"
             ws_item = ws / "2483365750" / "Kuwait" / "Bundles" / "Items" / "Guns" / "Kuwait_Monarchist" / "English.dat"
-            local_item = root / "LocalMaps" / "Kuwait" / "Bundles" / "Items" / "Guns" / "Kuwait_Monarchist" / "English.dat"
-            for p in (vanilla_item, ws_item, local_item):
+            for p in (vanilla_item, ws_item):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("Name Test\n", encoding="utf-8")
 
-            self.assertEqual(detect_icon_category(vanilla_item, game_root=game, workshop_root=ws), VANILLA_CATEGORY)
-            self.assertEqual(detect_icon_category(ws_item, game_root=game, workshop_root=ws), "2483365750")
-            # Even without workshop_root passed, standard steamapps/workshop/content/304930/<ID> is recognized
-            self.assertEqual(detect_icon_category(ws_item), "2483365750")
-            self.assertEqual(detect_icon_category(local_item, game_root=game, workshop_root=ws), "Kuwait")
-            self.assertEqual(detect_icon_category(local_item, origin="vanilla"), VANILLA_CATEGORY)
+            guid_a = "11111111222233334444555566667777"
+            guid_b = "aaaaaaaabbbbccccddddeeeeffffffff"
+            (vanilla_item.parent / "Eaglefire.dat").write_text(f"GUID {guid_a}\nID 5000\n", encoding="utf-8")
+            (ws_item.parent / "Kuwait_Monarchist.dat").write_text(
+                f"GUID AAAAAAAA-BBBB-CCCC-DDDD-EEEEFFFFFFFF\nID 5000\n", encoding="utf-8"
+            )
 
-            icons_root = root / "SavedIcons"
-            p_van = icon_save_path(icons_root, category=VANILLA_CATEGORY, asset_folder_name="Eaglefire", asset_id=5000)
-            p_mod = icon_save_path(icons_root, category="2483365750", asset_folder_name="Kuwait_Monarchist", asset_id=5000)
-            p_van.parent.mkdir(parents=True, exist_ok=True)
-            p_mod.parent.mkdir(parents=True, exist_ok=True)
+            self.assertEqual(item_guid_for_localization(vanilla_item), guid_a)
+            self.assertEqual(item_guid_for_localization(ws_item), guid_b)
+            self.assertEqual(detect_icon_category(vanilla_item, game_root=game, workshop_root=ws), VANILLA_CATEGORY)
+            self.assertEqual(detect_icon_category(ws_item), "2483365750")
+
+            # Auto-creating sibling Icons folder next to app
+            icons_root = default_icons_save_dir(app_dir=root / "AppBin", create=True)
+            self.assertTrue(icons_root.is_dir())
+
+            # Two distinct items sharing ID 5000 get flat, collision-free <guid>.png directly in Icons/
+            p_van = icon_save_path(icons_root, asset_guid=guid_a, asset_folder_name="Eaglefire", asset_id=5000)
+            p_mod = icon_save_path(icons_root, asset_guid=guid_b, asset_folder_name="Kuwait_Monarchist", asset_id=5000)
+            self.assertEqual(p_van, icons_root / f"{guid_a}.png")
+            self.assertEqual(p_mod, icons_root / f"{guid_b}.png")
             p_van.write_bytes(b"PNG_VAN")
             p_mod.write_bytes(b"PNG_MOD")
 
-            by_cat, flat = index_icons_categorized(icons_root)
+            # Fallback for ancient no-GUID asset stays flat and deterministic
+            p_noguid = icon_save_path(
+                icons_root, asset_guid="", asset_folder_name="OldItem", asset_id=99, asset_path=ws_item.parent
+            )
+            self.assertEqual(p_noguid.parent, icons_root)
+            self.assertTrue(p_noguid.name.startswith("noguid_OldItem_99_"))
+
+            by_guid = index_icons_by_guid(icons_root)
             self.assertEqual(
-                find_icon_for_asset(
-                    icons_root,
-                    category=VANILLA_CATEGORY,
-                    asset_folder_name="Eaglefire",
-                    asset_id=5000,
-                    by_cat=by_cat,
-                    flat=flat,
-                ),
+                find_icon_for_asset(icons_root, asset_guid=guid_a, asset_id=5000, by_guid=by_guid),
                 p_van,
             )
             self.assertEqual(
-                find_icon_for_asset(
-                    icons_root,
-                    category="2483365750",
-                    asset_folder_name="Kuwait_Monarchist",
-                    asset_id=5000,
-                    by_cat=by_cat,
-                    flat=flat,
-                ),
+                find_icon_for_asset(icons_root, asset_guid=guid_b, asset_id=5000, by_guid=by_guid),
                 p_mod,
             )
             self.assertEqual(count_saved_icons(icons_root), (2, 2))
@@ -778,6 +803,104 @@ class CoreFeatureTests(unittest.TestCase):
         self.assertIn("Magazine #5001", data.assembled_attachments)
         # Bare Monarchist gun is 296 tris; with Sight + Magazine attached it must be strictly larger
         self.assertGreater(data.total_triangles, 296)
+
+    def test_nested_blueprints_and_multi_mod_cross_crafting(self):
+        from unturned_translator.core.assets import scan_asset_catalog
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            vanilla = root / "Unturned" / "Bundles"
+            mod_a = root / "ModA" / "Bundles"
+            mod_b = root / "ModB" / "Bundles"
+            for d in (
+                vanilla / "Items" / "Supplies" / "Log_Maple",
+                vanilla / "Items" / "Tools" / "Saw",
+                vanilla / "Items" / "Supplies" / "Plank_Maple",
+                vanilla / "Items" / "Barricades" / "Stack_Log_Maple",
+                vanilla / "Items" / "Structures" / "Wall_Maple",
+                mod_a / "Items" / "Supplies" / "Crystal",
+                mod_b / "Items" / "Guns" / "CrystalRifle",
+            ):
+                d.mkdir(parents=True)
+
+            g_log = "94f9c6aa09c249dfbce4f195c0271b9c"
+            g_saw = "fd6bee4579884ee9ad0b729baf423ab1"
+            g_plank = "e73a23b102f24520a32ec0b2afaa6157"
+            g_stack = "1f943f37293a41b1ada84cb18c4bd706"
+            g_wall = "beffddf4ffd442c4a6cc9b938d14b1ca"
+            g_crys = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            g_rifle = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+            (vanilla / "Items" / "Supplies" / "Log_Maple" / "Log_Maple.dat").write_text(
+                f"GUID {g_log}\nType Supply\nID 39\n", encoding="utf-8"
+            )
+            (vanilla / "Items" / "Supplies" / "Log_Maple" / "English.dat").write_text("Name Maple Log\n", encoding="utf-8")
+            (vanilla / "Items" / "Tools" / "Saw" / "Saw.dat").write_text(
+                f"GUID {g_saw}\nType Tool\nID 141\n", encoding="utf-8"
+            )
+            (vanilla / "Items" / "Tools" / "Saw" / "English.dat").write_text("Name Saw\n", encoding="utf-8")
+            (vanilla / "Items" / "Supplies" / "Plank_Maple" / "Plank_Maple.dat").write_text(
+                f'GUID {g_plank}\nType Supply\nID 61\nBlueprints\n[\n\t{{\n'
+                f'\t\tCategoryTag "cdb2df24b76d4c6e9d8411c940d8337f"\n'
+                f'\t\tInputItems\n\t\t[\n\t\t\t{{\n\t\t\t\tID "{g_log}"\n\t\t\t}}\n'
+                f'\t\t\t{{\n\t\t\t\tID "{g_saw}"\n\t\t\t\tDelete false\n\t\t\t}}\n\t\t]\n'
+                f'\t\tOutputItems this x 3\n\t}}\n]\n',
+                encoding="utf-8",
+            )
+            (vanilla / "Items" / "Supplies" / "Plank_Maple" / "English.dat").write_text("Name Maple Plank\n", encoding="utf-8")
+            (vanilla / "Items" / "Barricades" / "Stack_Log_Maple" / "Stack_Log_Maple.dat").write_text(
+                f'GUID {g_stack}\nType Barricade\nID 1900\nBlueprints\n[\n'
+                f'\t{{\n\t\tInputItems "{g_log} x 12"\n\t\tOutputItems this\n\t}}\n'
+                f'\t{{\n\t\tCategoryTag "7ed29f9101ae4523a3b2e389414b7bd9"\n\t\tInputItems this\n\t\tOutputItems "{g_log} x 12"\n\t}}\n]\n',
+                encoding="utf-8",
+            )
+            (vanilla / "Items" / "Barricades" / "Stack_Log_Maple" / "English.dat").write_text("Name Stacked Logs\n", encoding="utf-8")
+            (vanilla / "Items" / "Structures" / "Wall_Maple" / "Wall_Maple.dat").write_text(
+                f'GUID {g_wall}\nType Structure\nID 33\nBlueprints\n[\n'
+                f'\t{{\n\t\tCategoryTag "71d9e182c18b4aad8e87778e4f621995"\n\t\tInputItems "{g_log} x 3"\n\t\tOutputItems this\n\t}}\n'
+                f'\t{{\n\t\tInputItems "{g_stack}"\n\t\tOutputItems\n\t\t[\n\t\t\tthis\n\t\t\t"{g_log} x 9"\n\t\t]\n\t}}\n]\n',
+                encoding="utf-8",
+            )
+            (vanilla / "Items" / "Structures" / "Wall_Maple" / "English.dat").write_text("Name Maple Wall\n", encoding="utf-8")
+
+            # ModA crystal + ModB gun crafted from ModA crystal + Vanilla Maple Plank!
+            (mod_a / "Items" / "Supplies" / "Crystal" / "Crystal.dat").write_text(
+                f"GUID {g_crys}\nType Supply\nID 9101\n", encoding="utf-8"
+            )
+            (mod_a / "Items" / "Supplies" / "Crystal" / "English.dat").write_text("Name Crystal\n", encoding="utf-8")
+            (mod_b / "Items" / "Guns" / "CrystalRifle" / "CrystalRifle.dat").write_text(
+                f'GUID {g_rifle}\nType Gun\nID 9201\nBlueprints\n[\n'
+                f'\t{{\n\t\tInputItems\n\t\t[\n\t\t\t"{g_crys} x 2"\n\t\t\t"{g_plank} x 6"\n\t\t]\n\t\tOutputItems this\n\t}}\n'
+                f'\t{{\n\t\tOperation RepairTargetItem\n\t\tInputItems "{g_crys} x 1"\n\t}}\n]\n',
+                encoding="utf-8",
+            )
+            (mod_b / "Items" / "Guns" / "CrystalRifle" / "English.dat").write_text("Name Crystal Rifle\n", encoding="utf-8")
+
+            cat = scan_asset_catalog([mod_a, mod_b], vanilla_root=root / "Unturned")
+            log_rec = cat.resolve_item(39)
+            plank_rec = cat.resolve_item(61)
+            rifle_rec = cat.resolve_item(9201)
+            self.assertIsNotNone(log_rec)
+            self.assertIsNotNone(plank_rec)
+            self.assertIsNotNone(rifle_rec)
+
+            # Maple Log is a raw leaf material (byproduct refund from Wall_Maple excluded) with 3 used_in targets
+            self.assertEqual(cat.craft_producers.get(log_rec.key, []), [])
+            used_names = {r.english_name for r, _bp in cat.used_in_blueprints[log_rec.key]}
+            self.assertTrue({"Maple Plank", "Stacked Logs", "Maple Wall"}.issubset(used_names))
+
+            # Plank uses Saw as non-consumed Tool (Delete false), NOT as consumable supply
+            self.assertEqual(len(plank_rec.blueprints), 1)
+            self.assertEqual(plank_rec.blueprints[0].tool_guid, g_saw)
+            self.assertEqual(len(plank_rec.blueprints[0].supplies), 1)
+            self.assertEqual(plank_rec.blueprints[0].outputs[0].amount, 3)
+
+            # Cross-mod crafting tree: Crystal Rifle (ModB) -> 2 Crystal (ModA) + 6 Maple Plank (Vanilla) -> 2 Maple Log (Vanilla)
+            tree = cat.build_crafting_tree(rifle_rec.key, max_depth=5)
+            base_by_id = {iid: amt for _r, iid, _lbl, amt in cat.aggregate_base_materials(tree)}
+            self.assertEqual(base_by_id[9101], 2)  # 2 Crystals from ModA
+            self.assertEqual(base_by_id[39], 2)    # 6 Planks = 2 batches * 1 Log = 2 Logs from Vanilla
+            self.assertTrue(rifle_rec.blueprints[1].is_repair)
 
 
 if __name__ == "__main__":

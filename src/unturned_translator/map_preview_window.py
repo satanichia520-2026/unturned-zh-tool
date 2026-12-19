@@ -236,8 +236,10 @@ class _MapRadarCanvas(QWidget):
             if not (-200 <= pt.x() <= self.width() + 200 and -120 <= pt.y() <= self.height() + 120):
                 continue
 
-            display_name = self._edits.get(node.node_id, node.name) or node.name
-            is_modified = display_name != node.name
+            edited = self._edits.get(node.node_id, node.translated_name).strip()
+            display_name = edited or node.name
+            is_dirty = edited != node.translated_name.strip()
+            is_translated = bool(edited) and edited != node.name
             is_selected = node.node_id == self._selected_node_id
             is_hovered = node.node_id == self._hover_node_id
 
@@ -253,9 +255,13 @@ class _MapRadarCanvas(QWidget):
                 painter.drawLine(QPointF(pt.x(), pt.y() - r - 4), QPointF(pt.x(), pt.y() - r + 3))
                 painter.drawLine(QPointF(pt.x(), pt.y() + r - 3), QPointF(pt.x(), pt.y() + r + 4))
 
-            # Subtle center dot for modified or other nodes (clean Unturned style)
-            if is_selected or is_modified or is_other:
-                dot_color = QColor("#22c55e") if is_modified else (QColor("#f59e0b") if is_other else accent_color)
+            # Subtle center dot for dirty, translated, or other nodes (clean Unturned style)
+            if is_selected or is_dirty or is_translated or is_other:
+                dot_color = (
+                    QColor("#fde047")
+                    if is_dirty
+                    else (QColor("#22c55e") if is_translated else (QColor("#f59e0b") if is_other else accent_color))
+                )
                 painter.setPen(QPen(QColor("#000000"), 1.2))
                 painter.setBrush(QBrush(dot_color))
                 painter.drawEllipse(pt, 3.5, 3.5)
@@ -274,8 +280,10 @@ class _MapRadarCanvas(QWidget):
 
             if is_selected:
                 text_color = QColor("#7dd3fc")
-            elif is_modified:
+            elif is_dirty:
                 text_color = QColor("#fde047")
+            elif is_translated:
+                text_color = QColor("#86efac")
             elif is_other:
                 text_color = QColor("#fdba74")
             else:
