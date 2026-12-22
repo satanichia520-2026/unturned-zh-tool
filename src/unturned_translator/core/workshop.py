@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from enum import StrEnum
 import os
@@ -11,7 +12,7 @@ import tempfile
 from typing import TYPE_CHECKING, Callable
 import zipfile
 
-from . import OperationCancelled, fast_find_files
+from . import _SKIP_DIRS, OperationCancelled, fast_find_files
 from .dat import read_dat
 
 if TYPE_CHECKING:
@@ -48,11 +49,23 @@ class WorkshopEntry:
         return f"{self.translated_keys}/{self.total_keys}"
 
 
-def inspect_workshop_file(source: Path, relative_path: Path) -> WorkshopEntry:
+_UNSET_PATH = object()
+
+
+def inspect_workshop_file(
+    source: Path,
+    relative_path: Path,
+    *,
+    chinese_path: Path | None | object = _UNSET_PATH,
+) -> WorkshopEntry:
     """Classify one English.dat and its sibling Schinese.dat without modifying files."""
     source = Path(source)
-    chinese_path = source.with_name("Schinese.dat")
-    has_zh = chinese_path.is_file()
+    if chinese_path is _UNSET_PATH:
+        zh_file = source.with_name("Schinese.dat")
+        has_zh = zh_file.is_file()
+    else:
+        zh_file = chinese_path  # type: ignore[assignment]
+        has_zh = zh_file is not None
     try:
         english = read_dat(source)
     except (OSError, ValueError) as exc:
@@ -73,7 +86,7 @@ def inspect_workshop_file(source: Path, relative_path: Path) -> WorkshopEntry:
     non_empty_entries = [entry for entry in english.entries if entry.value.strip()]
     total = len(non_empty_entries)
 
-    if not has_zh:
+    if not has_zh or zh_file is None:
         return WorkshopEntry(
             source,
             relative_path,
@@ -85,7 +98,7 @@ def inspect_workshop_file(source: Path, relative_path: Path) -> WorkshopEntry:
         )
 
     try:
-        chinese = read_dat(chinese_path)
+        chinese = read_dat(zh_file)
     except (OSError, ValueError) as exc:
         return WorkshopEntry(source, relative_path, TranslationStatus.NEEDS_CHECK, total, 0, total, True, str(exc))
 
@@ -141,6 +154,52 @@ def inspect_workshop_file(source: Path, relative_path: Path) -> WorkshopEntry:
     )
 
 
+def _fast_find_english_pairs(
+    root: Path,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> list[tuple[Path, Path | None]]:
+    """Single-pass os.scandir finding all English.dat together with any sibling Schinese.dat."""
+    base = Path(root)
+    if not base.is_dir():
+        raise ValueError(f"文件夹不存在：{base}")
+
+    pairs: list[tuple[Path, Path | None]] = []
+    stack: list[str] = [str(base)]
+    visited_dirs = 0
+
+    while stack:
+        if cancel_check is not None and (visited_dirs & 31) == 0 and cancel_check():
+            raise OperationCancelled("已取消扫描")
+        current = stack.pop()
+        visited_dirs += 1
+        en_path: Path | None = None
+        zh_path: Path | None = None
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if name.lower() not in _SKIP_DIRS:
+                                stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            low = name.lower()
+                            if low == "english.dat":
+                                en_path = Path(entry.path)
+                            elif low == "schinese.dat":
+                                zh_path = Path(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+        if en_path is not None:
+            pairs.append((en_path, zh_path))
+
+    pairs.sort(key=lambda pair: str(pair[0]).lower())
+    return pairs
+
+
 def scan_workshop_entries(
     root: Path,
     *,
@@ -153,15 +212,53 @@ def scan_workshop_entries(
         raise ValueError(f"文件夹不存在：{root}")
     if progress_cb is not None:
         progress_cb(0, 0, "正在遍历目录查找 English.dat…")
-    sources = fast_find_files(root, "english.dat", cancel_check=cancel_check)
-    total = len(sources)
-    entries: list[WorkshopEntry] = []
-    for idx, source in enumerate(sources, 1):
-        if cancel_check is not None and (idx & 15) == 0 and cancel_check():
-            raise OperationCancelled("已取消扫描")
-        entries.append(inspect_workshop_file(source, source.relative_to(root)))
-        if progress_cb is not None and (idx == total or idx % 20 == 0):
-            progress_cb(idx, total, f"正在解析翻译状态：{idx} / {total}")
+    pairs = _fast_find_english_pairs(root, cancel_check=cancel_check)
+    total = len(pairs)
+    if total == 0:
+        return []
+
+    if total < 48:
+        entries: list[WorkshopEntry] = []
+        for idx, (source, zh_path) in enumerate(pairs, 1):
+            if cancel_check is not None and (idx & 15) == 0 and cancel_check():
+                raise OperationCancelled("已取消扫描")
+            entries.append(inspect_workshop_file(source, source.relative_to(root), chinese_path=zh_path))
+            if progress_cb is not None and (idx == total or idx % 20 == 0):
+                progress_cb(idx, total, f"正在解析翻译状态：{idx} / {total}")
+        return entries
+
+    # Parallel small-file reading significantly improves cold NTFS / AV-scanned throughput on Windows
+    workers = min(8, max(2, os.cpu_count() or 4))
+    chunk_size = 32
+    chunks = [pairs[i : i + chunk_size] for i in range(0, total, chunk_size)]
+    ordered_chunks: list[list[WorkshopEntry] | None] = [None] * len(chunks)
+
+    def _process_chunk(chunk_idx: int, chunk: list[tuple[Path, Path | None]]) -> tuple[int, list[WorkshopEntry]]:
+        out: list[WorkshopEntry] = []
+        for i, (src, zh) in enumerate(chunk):
+            if cancel_check is not None and (i & 7) == 0 and cancel_check():
+                raise OperationCancelled("已取消扫描")
+            out.append(inspect_workshop_file(src, src.relative_to(root), chinese_path=zh))
+        return chunk_idx, out
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_process_chunk, idx, ch) for idx, ch in enumerate(chunks)]
+        for fut in as_completed(futures):
+            if cancel_check is not None and cancel_check():
+                for pending in futures:
+                    pending.cancel()
+                raise OperationCancelled("已取消扫描")
+            cidx, res = fut.result()
+            ordered_chunks[cidx] = res
+            done += len(res)
+            if progress_cb is not None:
+                progress_cb(done, total, f"正在解析翻译状态：{done} / {total}")
+
+    entries = []
+    for part in ordered_chunks:
+        if part:
+            entries.extend(part)
     return entries
 
 

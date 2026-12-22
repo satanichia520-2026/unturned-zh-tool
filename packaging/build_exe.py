@@ -63,8 +63,6 @@ EXCLUDED_MODULES = (
     "PySide6.QtSpatialAudio",
     "PySide6.QtSql",
     "PySide6.QtStateMachine",
-    "PySide6.QtSvg",
-    "PySide6.QtSvgWidgets",
     "PySide6.QtTest",
     "PySide6.QtTextToSpeech",
     "PySide6.QtUiTools",
@@ -74,7 +72,6 @@ EXCLUDED_MODULES = (
     "PySide6.QtWebEngineWidgets",
     "PySide6.QtWebSockets",
     "PySide6.QtWebView",
-    "PySide6.QtXml",
 )
 
 
@@ -146,6 +143,8 @@ def main() -> int:
         str(ROOT / "src"),
         "--add-data",
         f"{icon_path};packaging",
+        "--collect-data",
+        "qfluentwidgets",
         "--collect-data",
         "UnityPy",
         "--collect-data",

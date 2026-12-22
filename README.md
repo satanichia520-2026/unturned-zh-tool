@@ -47,10 +47,10 @@
 - **右侧筛选与选项抽屉**：集中管理来源、稀有度、配方/图标/汉化特征筛选、卡片尺寸及快捷开关。
 
 ### 6. 设置
-- **外观与个性化**：支持浅色 / 深色模式实时切换、多套预设强调色与自定义取色器、界面字号调节，以及自动扫描与气泡提示开关。
+- **外观与个性化**：基于 Windows 11 Fluent Design 界面，支持**跟随系统 / 浅色 / 深色**模式实时切换、多套 Win11 主题强调色圆点预设与原生调色盘、界面字号调节，以及自动扫描与右下角通知条开关。
 - **物品预览与目录配置**：统一管理 3D/2D 预览多选开关、资产浏览器默认选项，自动识别 Steam 游戏本体与创意工坊（`304930`）目录，并配置**图标保存目录 (`Icons`)**（默认自动新建于程序同级目录，按 GUID 扁平命名存储渲染图标，均支持手动修改）。
 - **快捷键设置**：支持自定义全局与各页面常用快捷键（保存、刷新、搜索、切页、地图雷达、筛选抽屉、批量生成图标等），内置作用域冲突检测与一键恢复默认。
-- **关于工具**：查看版本信息、开源协议与 GitHub 仓库/发布页入口。
+- **关于与更新**：支持启动时静默检测 GitHub Releases 新版本并在右下角轻量提示，也可手动检查更新、查看版本更新日志并一键跳转下载页。
 
 ## 下载与运行
 
@@ -70,12 +70,12 @@ python -m venv .venv
 
 ## 技术栈
 
-- Python 3.11+、PySide6（Qt for Python）
+- Python 3.11+、PySide6（Qt for Python）、PySide6-Fluent-Widgets（Windows 11 Fluent Design）
 - 内置纯 Python OOXML `.xlsx` 读写、UnityFS 资产解析（`UnityPy`）与硬件 3D 渲染（`PyOpenGL`）
 
 ## 开源协议
 
-本项目基于 [GNU General Public License v3.0 (GPLv3)](LICENSE) 开源；界面基于 PySide6（LGPLv3 / GPLv3）构建。
+本项目基于 [GNU General Public License v3.0 (GPLv3)](LICENSE) 开源；界面基于 PySide6 与 PySide6-Fluent-Widgets（GPLv3）构建。
 
 ## Community
 

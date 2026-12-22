@@ -14,8 +14,10 @@ from .dat import read_dat
 
 try:
     import UnityPy  # type: ignore
+    from UnityPy.helpers.MeshHelper import MeshHandler as _UnityMeshHandler  # type: ignore
 except ImportError:  # pragma: no cover - optional runtime guard
     UnityPy = None  # type: ignore
+    _UnityMeshHandler = None  # type: ignore
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +63,7 @@ _BUNDLE_CACHE: OrderedDict[Path, tuple[Any, dict[str, Any]]] = OrderedDict()
 _MAX_CACHED_BUNDLES = 6
 _ATTACH_INDEX_CACHE: OrderedDict[Path, tuple[dict[tuple[str, int], Path], dict[int, Path], dict[str, Path]]] = OrderedDict()
 _MAX_ATTACH_INDICES = 8
-_TEX_CACHE: OrderedDict[tuple[int, int], tuple[bytes, tuple[int, int]]] = OrderedDict()
+_TEX_CACHE: OrderedDict[tuple[str, str, str, int, int], tuple[bytes, tuple[int, int]]] = OrderedDict()
 _MAX_CACHED_TEXTURES = 160
 _MB_CONFIG_CACHE: OrderedDict[Path, tuple[Path, Path, str] | None] = OrderedDict()
 _MAX_MB_CONFIGS = 1024
@@ -302,10 +304,10 @@ def _extract_material(mr_obj: Any, submesh_idx: int) -> tuple[tuple[float, float
         return color, tex_rgba, tex_size
 
     try:
-        colors = dict(getattr(props, "m_Colors", []))
+        colors = {getattr(k, "name", k): v for k, v in getattr(props, "m_Colors", [])}
     except Exception:  # noqa: BLE001
         colors = {}
-    main_col = colors.get("_Color") or colors.get("_BaseColor")
+    main_col = colors.get("_Color") or colors.get("_BaseColor") or colors.get("_TintColor")
     if main_col is not None:
         try:
             color = (float(main_col.r), float(main_col.g), float(main_col.b), float(getattr(main_col, "a", 1.0)))
@@ -313,14 +315,23 @@ def _extract_material(mr_obj: Any, submesh_idx: int) -> tuple[tuple[float, float
             pass
 
     try:
-        texs = dict(getattr(props, "m_TexEnvs", []))
+        texs = {getattr(k, "name", k): v for k, v in getattr(props, "m_TexEnvs", [])}
     except Exception:  # noqa: BLE001
         texs = {}
     main_tex = texs.get("_MainTex") or texs.get("_BaseMap")
     tex_pptr = getattr(main_tex, "m_Texture", None) if main_tex is not None else None
     tex_pid = getattr(tex_pptr, "path_id", 0) if tex_pptr is not None else 0
     if tex_pptr is not None and tex_pid:
-        tex_key = (id(getattr(tex_pptr, "assets_file", None)), int(tex_pid))
+        af = getattr(tex_pptr, "assetsfile", None) or getattr(tex_pptr, "assets_file", None)
+        par = getattr(af, "parent", None)
+        gpar = getattr(par, "parent", None)
+        tex_key = (
+            str(getattr(gpar, "path", "") or ""),
+            str(getattr(par, "name", "") or ""),
+            str(getattr(af, "name", "") or ""),
+            int(getattr(tex_pptr, "file_id", 0)),
+            int(tex_pid),
+        )
         cached_tex = None
         with _CACHE_LOCK:
             cached_tex = _TEX_CACHE.get(tex_key)
@@ -350,6 +361,123 @@ def _extract_material(mr_obj: Any, submesh_idx: int) -> tuple[tuple[float, float
                 pass
 
     return color, tex_rgba, tex_size
+
+
+def _extract_mesh_groups_binary(
+    mesh_obj: Any,
+    world_mat: Mat4,
+    go_name: str,
+    mr_obj: Any,
+) -> list[SubMeshData] | None:
+    """Fast binary MeshHandler extraction skipping UnityPy's slow ASCII .obj export/parse round-trip."""
+    if _UnityMeshHandler is None:
+        return None
+    try:
+        handler = _UnityMeshHandler(mesh_obj)
+        handler.process()
+        if handler.m_VertexCount <= 0 or not handler.m_Vertices:
+            return []
+        sub_tris = handler.get_triangles()
+        if not sub_tris:
+            return []
+    except Exception:  # noqa: BLE001
+        return None
+
+    m00, m01, m02, m03 = world_mat[0]
+    m10, m11, m12, m13 = world_mat[1]
+    m20, m21, m22, m23 = world_mat[2]
+    sqrt = math.sqrt
+
+    positions: list[tuple[float, float, float]] = []
+    for pos in handler.m_Vertices:
+        vx = pos[0] if pos[0] == pos[0] else 0.0
+        vy = pos[1] if pos[1] == pos[1] else 0.0
+        vz = pos[2] if pos[2] == pos[2] else 0.0
+        positions.append((
+            m00 * vx + m01 * vy + m02 * vz + m03,
+            m10 * vx + m11 * vy + m12 * vz + m13,
+            m20 * vx + m21 * vy + m22 * vz + m23,
+        ))
+
+    normals: list[tuple[float, float, float]] = []
+    if handler.m_Normals:
+        for nrm in handler.m_Normals:
+            nx0 = nrm[0] if nrm[0] == nrm[0] else 0.0
+            ny0 = nrm[1] if nrm[1] == nrm[1] else 0.0
+            nz0 = nrm[2] if nrm[2] == nrm[2] else 0.0
+            nx = m00 * nx0 + m01 * ny0 + m02 * nz0
+            ny = m10 * nx0 + m11 * ny0 + m12 * nz0
+            nz = m20 * nx0 + m21 * ny0 + m22 * nz0
+            nlen = sqrt(nx * nx + ny * ny + nz * nz)
+            if nlen > 1e-8:
+                inv = 1.0 / nlen
+                normals.append((nx * inv, ny * inv, nz * inv))
+            else:
+                normals.append((0.0, 1.0, 0.0))
+
+    raw_uv0 = handler.m_UV0
+    uvs: list[tuple[float, float]] = (
+        [(u[0] if u[0] == u[0] else 0.0, u[1] if u[1] == u[1] else 0.0) for u in raw_uv0]
+        if raw_uv0
+        else []
+    )
+    n_pos = len(positions)
+    n_nrm = len(normals)
+    n_uv = len(uvs)
+
+    submeshes: list[SubMeshData] = []
+    for idx, triangles in enumerate(sub_tris):
+        if not triangles:
+            continue
+        flat_v: list[float] = []
+        flat_n: list[float] = []
+        flat_uv: list[float] = []
+        ext_v = flat_v.extend
+        ext_n = flat_n.extend
+        ext_uv = flat_uv.extend
+
+        for a, b, c in triangles:
+            # Match UnityPy's OBJ winding order (c, b, a)
+            if not (0 <= c < n_pos and 0 <= b < n_pos and 0 <= a < n_pos):
+                continue
+            p0, p1, p2 = positions[c], positions[b], positions[a]
+            ext_v(p0)
+            ext_v(p1)
+            ext_v(p2)
+            if c < n_nrm and b < n_nrm and a < n_nrm:
+                ext_n(normals[c])
+                ext_n(normals[b])
+                ext_n(normals[a])
+            else:
+                ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+                bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+                cx, cy, cz = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+                clen = sqrt(cx * cx + cy * cy + cz * cz)
+                fn = (cx / clen, cy / clen, cz / clen) if clen > 1e-8 else (0.0, 1.0, 0.0)
+                ext_n(fn)
+                ext_n(fn)
+                ext_n(fn)
+            if c < n_uv and b < n_uv and a < n_uv:
+                ext_uv(uvs[c])
+                ext_uv(uvs[b])
+                ext_uv(uvs[a])
+            else:
+                ext_uv((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+
+        if flat_v:
+            col, tex_rgba, tex_size = _extract_material(mr_obj, idx)
+            submeshes.append(
+                SubMeshData(
+                    name=go_name,
+                    vertices=tuple(flat_v),
+                    normals=tuple(flat_n),
+                    uvs=tuple(flat_uv),
+                    color=col,
+                    texture_rgba=tex_rgba,
+                    texture_size=tex_size,
+                )
+            )
+    return submeshes
 
 
 def _parse_obj_mesh_groups(
@@ -525,9 +653,13 @@ def _extract_prefab_raw_and_hooks(
         if mesh_pptr is not None and getattr(mesh_pptr, "path_id", 0):
             try:
                 mesh = mesh_pptr.read()
-                obj_text = mesh.export()
-                if isinstance(obj_text, str) and obj_text:
-                    collected.extend(_parse_obj_mesh_groups(obj_text, world_mat, go_name, renderer))
+                fast_groups = _extract_mesh_groups_binary(mesh, world_mat, go_name, renderer)
+                if fast_groups is not None:
+                    collected.extend(fast_groups)
+                else:
+                    obj_text = mesh.export()
+                    if isinstance(obj_text, str) and obj_text:
+                        collected.extend(_parse_obj_mesh_groups(obj_text, world_mat, go_name, renderer))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -764,6 +896,7 @@ def _build_mesh_preview(
     search_bundles_dirs: list[Path],
     game_root: Path | None = None,
     attachment_resolver: Callable[[str, str], Path | None] | None = None,
+    for_icon_only: bool = False,
 ) -> AssetPreviewData | None:
     if not raw_submeshes:
         return None
@@ -792,12 +925,13 @@ def _build_mesh_preview(
 
     icon_mat = hooks.get("icon")
     icon_mat_tuple = tuple(tuple(row) for row in icon_mat) if icon_mat is not None else None
-    normalized = _normalize_submeshes(assembled)
+    # When streaming 2D icons with an Icon hook camera, skip the extra _normalize_submeshes pass!
+    normalized = () if (for_icon_only and icon_mat_tuple is not None) else tuple(_normalize_submeshes(assembled))
     return AssetPreviewData(
         kind="mesh",
         asset_label=asset_label,
         bundle_name=bundle_name,
-        submeshes=tuple(normalized),
+        submeshes=normalized,
         raw_submeshes=tuple(assembled),
         icon_camera_mat=icon_mat_tuple,
         size_x=_parse_int_meta(meta, "size_x", 1),
@@ -872,6 +1006,7 @@ def _extract_from_container(
     search_bundles_dirs: list[Path],
     game_root: Path | None = None,
     attachment_resolver: Callable[[str, str], Path | None] | None = None,
+    for_icon_only: bool = False,
 ) -> AssetPreviewData | None:
     """Locate the best prefab or 2D texture under folder_prefix_lower inside a loaded UnityFS container."""
     prefix = folder_prefix_lower.rstrip("/") + "/" if folder_prefix_lower else ""
@@ -891,6 +1026,7 @@ def _extract_from_container(
                 search_bundles_dirs=search_bundles_dirs,
                 game_root=game_root,
                 attachment_resolver=attachment_resolver,
+                for_icon_only=for_icon_only,
             )
             if built is not None:
                 return built
@@ -939,6 +1075,7 @@ def _extract_from_container(
                     search_bundles_dirs=search_bundles_dirs,
                     game_root=game_root,
                     attachment_resolver=attachment_resolver,
+                    for_icon_only=for_icon_only,
                 )
                 if built is not None:
                     return built
@@ -952,6 +1089,7 @@ def _extract_from_legacy_unity3d(
     search_bundles_dirs: list[Path],
     game_root: Path | None = None,
     attachment_resolver: Callable[[str, str], Path | None] | None = None,
+    for_icon_only: bool = False,
 ) -> AssetPreviewData | None:
     env, lower_map = _load_bundle_indexed(bundle_path)
     # Try container first
@@ -969,6 +1107,7 @@ def _extract_from_legacy_unity3d(
                         search_bundles_dirs=search_bundles_dirs,
                         game_root=game_root,
                         attachment_resolver=attachment_resolver,
+                        for_icon_only=for_icon_only,
                     )
                     if built is not None:
                         return built
@@ -990,6 +1129,7 @@ def _extract_from_legacy_unity3d(
                     search_bundles_dirs=search_bundles_dirs,
                     game_root=game_root,
                     attachment_resolver=attachment_resolver,
+                    for_icon_only=for_icon_only,
                 )
                 if built is not None:
                     return built
@@ -1001,6 +1141,8 @@ def resolve_asset_preview(
     *,
     game_root: Path | None = None,
     attachment_resolver: Callable[[str, str], Path | None] | None = None,
+    meta: dict[str, str] | None = None,
+    for_icon_only: bool = False,
 ) -> AssetPreviewData | None:
     """Resolve and extract 3D mesh (with auto-mounted Gun attachments) or 2D clothing texture."""
     if UnityPy is None:
@@ -1009,8 +1151,8 @@ def resolve_asset_preview(
     if not folder.is_dir():
         return None
 
-    meta = _read_sibling_asset_meta(folder)
-    override_mb = meta.get("master_bundle_override", "")
+    asset_meta = meta if meta is not None else _read_sibling_asset_meta(folder)
+    override_mb = asset_meta.get("master_bundle_override", "")
     mb_info = _find_masterbundle_config(folder)
 
     search_bundles_dirs: list[Path] = []
@@ -1030,19 +1172,25 @@ def resolve_asset_preview(
         if gb.is_dir() and gb not in search_bundles_dirs:
             search_bundles_dirs.append(gb)
 
-    # 1. Check sibling legacy .unity3d first
-    legacy_candidates = sorted(
-        (p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".unity3d"),
-        key=lambda p: p.name.lower(),
-    )
+    # 1. Check sibling legacy .unity3d first (fast os.scandir without stat overhead)
+    legacy_candidates: list[Path] = []
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                if entry.name.lower().endswith(".unity3d") and entry.is_file(follow_symlinks=False):
+                    legacy_candidates.append(Path(entry.path))
+    except OSError:
+        pass
+    legacy_candidates.sort(key=lambda p: p.name.lower())
     for u3d in legacy_candidates:
         try:
             res = _extract_from_legacy_unity3d(
                 u3d,
-                meta=meta,
+                meta=asset_meta,
                 search_bundles_dirs=search_bundles_dirs,
                 game_root=game_root,
                 attachment_resolver=attachment_resolver,
+                for_icon_only=for_icon_only,
             )
             if res is not None:
                 return res
@@ -1053,7 +1201,9 @@ def resolve_asset_preview(
     if mb_info is not None:
         bundle_file, mb_dir, prefix = mb_info
         try:
-            rel_dir = folder.resolve().relative_to(mb_dir.resolve()).as_posix()
+            rel_dir = os.path.relpath(str(folder), str(mb_dir)).replace("\\", "/")
+            if rel_dir == ".":
+                rel_dir = ""
         except ValueError:
             rel_dir = ""
         full_prefix = f"{prefix}/{rel_dir}".strip("/") if prefix else rel_dir
@@ -1063,10 +1213,11 @@ def resolve_asset_preview(
                 lower_map,
                 full_prefix.lower(),
                 bundle_file.name,
-                meta=meta,
+                meta=asset_meta,
                 search_bundles_dirs=search_bundles_dirs,
                 game_root=game_root,
                 attachment_resolver=attachment_resolver,
+                for_icon_only=for_icon_only,
             )
             if res is not None:
                 return res
@@ -1087,10 +1238,11 @@ def resolve_asset_preview(
                             lower_map,
                             folder_prefix,
                             core_mb.name,
-                            meta=meta,
+                            meta=asset_meta,
                             search_bundles_dirs=search_bundles_dirs,
                             game_root=game_root,
                             attachment_resolver=attachment_resolver,
+                            for_icon_only=for_icon_only,
                         )
                         if res is not None:
                             return res

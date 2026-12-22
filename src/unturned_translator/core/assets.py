@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, replace
 import html
 import os
 from pathlib import Path
@@ -674,14 +675,32 @@ def _classify_asset_type(raw_type: str) -> tuple[str, str, str]:
     return ("other", "other", raw_type.strip() or "未知类型")
 
 
-def _extract_localization(folder: Path) -> tuple[str, str, str, str, Path | None, Path | None]:
-    en_path = folder / "English.dat"
-    zh_path = folder / "Schinese.dat"
-    en_name = en_desc = zh_name = zh_desc = ""
-    has_en = en_path.is_file()
-    has_zh = zh_path.is_file()
+_UNSET_LOC = object()
 
-    if has_en:
+
+def _extract_localization(
+    folder: Path,
+    *,
+    en_path_hint: Path | None | object = _UNSET_LOC,
+    zh_path_hint: Path | None | object = _UNSET_LOC,
+) -> tuple[str, str, str, str, Path | None, Path | None]:
+    if en_path_hint is _UNSET_LOC:
+        en_path: Path | None = folder / "English.dat"
+        has_en = en_path.is_file()
+    else:
+        en_path = en_path_hint  # type: ignore[assignment]
+        has_en = en_path is not None
+
+    if zh_path_hint is _UNSET_LOC:
+        zh_path: Path | None = folder / "Schinese.dat"
+        has_zh = zh_path.is_file()
+    else:
+        zh_path = zh_path_hint  # type: ignore[assignment]
+        has_zh = zh_path is not None
+
+    en_name = en_desc = zh_name = zh_desc = ""
+
+    if has_en and en_path is not None:
         try:
             en_doc = read_dat(en_path)
             en_map = en_doc.by_key()
@@ -692,7 +711,7 @@ def _extract_localization(folder: Path) -> tuple[str, str, str, str, Path | None
         except (OSError, ValueError):
             pass
 
-    if has_zh:
+    if has_zh and zh_path is not None:
         try:
             zh_doc = read_dat(zh_path)
             zh_map = zh_doc.by_key()
@@ -715,11 +734,12 @@ def _find_asset_dat_files(
     root: Path,
     *,
     cancel_check: Callable[[], bool] | None = None,
-) -> list[Path]:
+) -> list[tuple[Path, Path | None, Path | None]]:
+    """Single-pass os.scandir collecting (asset_dat, sibling_english_dat, sibling_schinese_dat)."""
     base = Path(root)
     if not base.is_dir():
         return []
-    found: list[Path] = []
+    found: list[tuple[Path, Path | None, Path | None]] = []
     stack: list[str] = [str(base)]
     visited = 0
 
@@ -728,6 +748,9 @@ def _find_asset_dat_files(
             raise OperationCancelled("已取消资产扫描")
         cur = stack.pop()
         visited += 1
+        dats: list[Path] = []
+        en_path: Path | None = None
+        zh_path: Path | None = None
         try:
             with os.scandir(cur) as it:
                 for entry in it:
@@ -737,13 +760,20 @@ def _find_asset_dat_files(
                         if entry.is_dir(follow_symlinks=False):
                             if nl not in _SKIP_DIRS:
                                 stack.append(entry.path)
-                        elif entry.is_file(follow_symlinks=False) and nl.endswith(".dat") and nl not in _IGNORE_DAT_NAMES:
-                            found.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False) and nl.endswith(".dat"):
+                            if nl == "english.dat":
+                                en_path = Path(entry.path)
+                            elif nl == "schinese.dat":
+                                zh_path = Path(entry.path)
+                            elif nl not in _IGNORE_DAT_NAMES:
+                                dats.append(Path(entry.path))
                     except OSError:
                         continue
         except OSError:
             continue
-    found.sort(key=lambda p: str(p).lower())
+        for dp in dats:
+            found.append((dp, en_path, zh_path))
+    found.sort(key=lambda item: str(item[0]).lower())
     return found
 
 
@@ -754,6 +784,8 @@ def _parse_asset_file(
     *,
     source_label: str = "",
     key_prefix: str = "",
+    en_path_hint: Path | None | object = _UNSET_LOC,
+    zh_path_hint: Path | None | object = _UNSET_LOC,
 ) -> AssetRecord | None:
     try:
         raw_bytes = dat_path.read_bytes()
@@ -783,7 +815,11 @@ def _parse_asset_file(
     blueprints = _parse_blueprints(kv, asset_id, guid, nested_blueprints=nested_bps)
 
     folder = dat_path.parent
-    en_name, zh_name, en_desc, zh_desc, en_dat, zh_dat = _extract_localization(folder)
+    en_name, zh_name, en_desc, zh_desc, en_dat, zh_dat = _extract_localization(
+        folder,
+        en_path_hint=en_path_hint,
+        zh_path_hint=zh_path_hint,
+    )
 
     try:
         rel = dat_path.relative_to(root)
@@ -823,8 +859,13 @@ class AssetCatalog:
     """Indexed collection of Unturned mod + optional vanilla assets with crafting & reference graphs."""
 
     def __init__(self, records: list[AssetRecord]) -> None:
-        self.records: tuple[AssetRecord, ...] = tuple(records)
-        self.by_key: dict[str, AssetRecord] = {r.key: r for r in records}
+        self._records_list: list[AssetRecord] = list(records)
+        self.records: tuple[AssetRecord, ...] = tuple(self._records_list)
+        self._index_by_key: dict[str, int] = {r.key: idx for idx, r in enumerate(self._records_list)}
+        self.by_key: dict[str, AssetRecord] = {r.key: r for r in self._records_list}
+        self._keys_by_folder: dict[str, list[str]] = defaultdict(list)
+        for rec in self._records_list:
+            self._keys_by_folder[self._norm_folder_key(rec.folder)].append(rec.key)
         self.by_guid: dict[str, AssetRecord] = {}
         self.by_item_id: dict[int, AssetRecord] = {}
         self.by_any_id: dict[int, AssetRecord] = {}
@@ -844,6 +885,93 @@ class AssetCatalog:
                     self.by_any_id[rec.asset_id] = rec
 
         self._build_graphs()
+
+    @staticmethod
+    def _norm_folder_key(folder: Path) -> str:
+        return os.path.normcase(os.path.normpath(os.path.abspath(str(folder))))
+
+    def refresh_folder_localization(self, folder: Path) -> list[AssetRecord]:
+        """Re-read English.dat / Schinese.dat for assets in ``folder`` and update catalog records in place."""
+        fkey = self._norm_folder_key(folder)
+        keys = self._keys_by_folder.get(fkey)
+        if not keys:
+            try:
+                fkey = os.path.normcase(str(Path(folder).resolve()))
+            except OSError:
+                return []
+            keys = self._keys_by_folder.get(fkey)
+            if not keys:
+                return []
+
+        en_name, zh_name, en_desc, zh_desc, en_dat, zh_dat = _extract_localization(Path(folder))
+        updated_records: list[AssetRecord] = []
+        changed_any = False
+
+        for key in keys:
+            old = self.by_key.get(key)
+            if old is None:
+                continue
+            new_en_name = en_name or old.folder.name
+            if (
+                old.english_name == new_en_name
+                and old.chinese_name == zh_name
+                and old.english_desc == en_desc
+                and old.chinese_desc == zh_desc
+                and old.english_dat == en_dat
+                and old.schinese_dat == zh_dat
+            ):
+                continue
+
+            updated = replace(
+                old,
+                english_name=new_en_name,
+                chinese_name=zh_name,
+                english_desc=en_desc,
+                chinese_desc=zh_desc,
+                english_dat=en_dat,
+                schinese_dat=zh_dat,
+            )
+            idx = self._index_by_key.get(key)
+            if idx is not None:
+                self._records_list[idx] = updated
+            self.by_key[key] = updated
+            if updated.guid and self.by_guid.get(updated.guid) is old:
+                self.by_guid[updated.guid] = updated
+            if updated.asset_id is not None:
+                if self.by_item_id.get(updated.asset_id) is old:
+                    self.by_item_id[updated.asset_id] = updated
+                if self.by_any_id.get(updated.asset_id) is old:
+                    self.by_any_id[updated.asset_id] = updated
+
+            # Update cached record references in blueprint producer / reverse-usage / reference tables
+            for prod_list in self.craft_producers.values():
+                for i, (owner, bp) in enumerate(prod_list):
+                    if owner.key == key:
+                        prod_list[i] = (updated, bp)
+            for used_list in self.used_in_blueprints.values():
+                for i, (owner, bp) in enumerate(used_list):
+                    if owner.key == key:
+                        used_list[i] = (updated, bp)
+            if updated.display_name != old.display_name:
+                for ref_list in self.references_to.values():
+                    for i, ref in enumerate(ref_list):
+                        if ref.source_key == key:
+                            ref_list[i] = replace(ref, source_name=updated.display_name)
+
+            updated_records.append(updated)
+            changed_any = True
+
+        if changed_any:
+            self.records = tuple(self._records_list)
+        return updated_records
+
+    def refresh_record_localization(self, asset_key: str) -> AssetRecord | None:
+        """Refresh localization from disk for one asset key and return the latest AssetRecord."""
+        rec = self.by_key.get(asset_key)
+        if rec is None:
+            return None
+        self.refresh_folder_localization(rec.folder)
+        return self.by_key.get(asset_key)
 
     def resolve_item(self, item_id: int | None, item_guid: str | None = None) -> AssetRecord | None:
         if item_guid:
@@ -1079,63 +1207,115 @@ def scan_asset_catalog(
     if progress_cb is not None:
         progress_cb(0, 0, f"正在遍历 {len(primary_roots)} 个模组/地图资产目录…")
 
-    mod_batches: list[tuple[int, Path, str, list[Path]]] = []
-    seen_files: set[Path] = set()
+    mod_batches: list[tuple[int, Path, str, list[tuple[Path, Path | None, Path | None]]]] = []
+    seen_files: set[str] = set()
     total_mod_files = 0
     for idx, root in enumerate(primary_roots):
         label = _friendly_root_label(root)
         files = _find_asset_dat_files(root, cancel_check=cancel_check)
-        deduped: list[Path] = []
-        for f in files:
-            rf = f.resolve()
-            if rf not in seen_files:
-                seen_files.add(rf)
-                deduped.append(f)
+        deduped: list[tuple[Path, Path | None, Path | None]] = []
+        for item in files:
+            norm = os.path.normcase(os.path.normpath(os.path.abspath(str(item[0]))))
+            if norm not in seen_files:
+                seen_files.add(norm)
+                deduped.append(item)
         mod_batches.append((idx, root, label, deduped))
         total_mod_files += len(deduped)
 
-    vanilla_files: list[Path] = []
+    vanilla_files: list[tuple[Path, Path | None, Path | None]] = []
     vanilla_base: Path | None = None
     if vanilla_root is not None:
         vr = Path(vanilla_root)
         bundles = vr / "Bundles" if (vr / "Bundles").is_dir() else vr
-        if bundles.is_dir() and bundles.resolve() not in seen_roots:
-            if progress_cb is not None:
-                progress_cb(0, 0, "正在遍历游戏本体原版资产…")
-            vanilla_base = bundles
-            for f in _find_asset_dat_files(bundles, cancel_check=cancel_check):
-                rf = f.resolve()
-                if rf not in seen_files:
-                    seen_files.add(rf)
-                    vanilla_files.append(f)
+        if bundles.is_dir():
+            bundles_res = bundles.resolve()
+            if bundles_res not in seen_roots:
+                if progress_cb is not None:
+                    progress_cb(0, 0, "正在遍历游戏本体原版资产…")
+                vanilla_base = bundles
+                for item in _find_asset_dat_files(bundles, cancel_check=cancel_check):
+                    norm = os.path.normcase(os.path.normpath(os.path.abspath(str(item[0]))))
+                    if norm not in seen_files:
+                        seen_files.add(norm)
+                        vanilla_files.append(item)
 
     total = total_mod_files + len(vanilla_files)
     records: list[AssetRecord] = []
-    done = 0
 
+    # Build flat parse work list so small-file I/O can run concurrently across worker threads
+    work_items: list[tuple[Path, Path | None, Path | None, Path, str, str, str]] = []
     multi_mod = len(mod_batches) > 1
-    for idx, root, label, files in mod_batches:
+    for idx, root_res, label, files in mod_batches:
         key_prefix = f"mod{idx}" if multi_mod else "mod"
-        for path in files:
+        for dp, en_p, zh_p in files:
+            work_items.append((dp, en_p, zh_p, root_res, "mod", label, key_prefix))
+    if vanilla_base is not None:
+        for dp, en_p, zh_p in vanilla_files:
+            work_items.append((dp, en_p, zh_p, vanilla_base, "vanilla", "原版", "vanilla"))
+
+    if total < 64:
+        done = 0
+        for dp, en_p, zh_p, base_r, origin, label, kp in work_items:
             done += 1
             if cancel_check is not None and (done & 31) == 0 and cancel_check():
                 raise OperationCancelled("已取消资产扫描")
-            rec = _parse_asset_file(path, root, "mod", source_label=label, key_prefix=key_prefix)
+            rec = _parse_asset_file(
+                dp,
+                base_r,
+                origin,
+                source_label=label,
+                key_prefix=kp,
+                en_path_hint=en_p,
+                zh_path_hint=zh_p,
+            )
             if rec is not None:
                 records.append(rec)
             if progress_cb is not None and (done == total or done % 40 == 0):
                 progress_cb(done, total, f"正在解析资产数据：{done} / {total}")
+    else:
+        workers = min(8, max(2, os.cpu_count() or 4))
+        chunk_size = 40
+        chunks = [work_items[i : i + chunk_size] for i in range(0, total, chunk_size)]
+        ordered_chunks: list[list[AssetRecord] | None] = [None] * len(chunks)
 
-    if vanilla_base is not None:
-        for path in vanilla_files:
-            done += 1
-            if cancel_check is not None and (done & 31) == 0 and cancel_check():
-                raise OperationCancelled("已取消资产扫描")
-            rec = _parse_asset_file(path, vanilla_base, "vanilla", source_label="原版", key_prefix="vanilla")
-            if rec is not None:
-                records.append(rec)
-            if progress_cb is not None and (done == total or done % 40 == 0):
-                progress_cb(done, total, f"正在解析原版参考资产：{done} / {total}")
+        def _parse_chunk(
+            cidx: int,
+            chunk: list[tuple[Path, Path | None, Path | None, Path, str, str, str]],
+        ) -> tuple[int, list[AssetRecord], int]:
+            out: list[AssetRecord] = []
+            for i, (dp, en_p, zh_p, base_r, origin, label, kp) in enumerate(chunk):
+                if cancel_check is not None and (i & 7) == 0 and cancel_check():
+                    raise OperationCancelled("已取消资产扫描")
+                rec = _parse_asset_file(
+                    dp,
+                    base_r,
+                    origin,
+                    source_label=label,
+                    key_prefix=kp,
+                    en_path_hint=en_p,
+                    zh_path_hint=zh_p,
+                )
+                if rec is not None:
+                    out.append(rec)
+            return cidx, out, len(chunk)
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_parse_chunk, idx, ch) for idx, ch in enumerate(chunks)]
+            for fut in as_completed(futures):
+                if cancel_check is not None and cancel_check():
+                    for pending in futures:
+                        pending.cancel()
+                    raise OperationCancelled("已取消资产扫描")
+                cidx, parsed_recs, chunk_n = fut.result()
+                ordered_chunks[cidx] = parsed_recs
+                done += chunk_n
+                if progress_cb is not None:
+                    progress_cb(done, total, f"正在解析资产数据：{done} / {total}")
+
+        for part in ordered_chunks:
+            if part:
+                records.extend(part)
 
     if progress_cb is not None:
         progress_cb(total, total, "正在构建合成配方树与关联索引…")

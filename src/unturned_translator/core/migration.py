@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import tempfile
 from dataclasses import dataclass
@@ -94,7 +95,11 @@ def inspect_difference(difference: FileDifference) -> ComparisonInspection:
 
     try:
         new_en = read_dat(difference.new_path)
-        old_en = read_dat(difference.old_path) if difference.old_path else None
+        # For UNCHANGED files, old English.dat is byte-identical to new English.dat — avoid parsing twice!
+        if difference.change is Change.UNCHANGED and difference.old_path is not None:
+            old_en = new_en
+        else:
+            old_en = read_dat(difference.old_path) if difference.old_path else None
         old_zh = read_dat(old_zh_path) if has_old_zh else None
         new_zh = read_dat(new_zh_path) if has_new_zh else None
     except (OSError, ValueError) as exc:
@@ -241,13 +246,49 @@ def inspect_differences(
     cancel_check: Callable[[], bool] | None = None,
 ) -> list[ComparisonInspection]:
     total = len(differences)
-    results: list[ComparisonInspection] = []
-    for idx, difference in enumerate(differences, 1):
-        if cancel_check is not None and (idx & 15) == 0 and cancel_check():
-            raise OperationCancelled("已取消对照分析")
-        results.append(inspect_difference(difference))
-        if progress_cb is not None and (idx == total or idx % 20 == 0):
-            progress_cb(idx, total, f"正在分析译文差异：{idx} / {total}")
+    if total == 0:
+        return []
+    if total < 48:
+        results: list[ComparisonInspection] = []
+        for idx, difference in enumerate(differences, 1):
+            if cancel_check is not None and (idx & 15) == 0 and cancel_check():
+                raise OperationCancelled("已取消对照分析")
+            results.append(inspect_difference(difference))
+            if progress_cb is not None and (idx == total or idx % 20 == 0):
+                progress_cb(idx, total, f"正在分析译文差异：{idx} / {total}")
+        return results
+
+    workers = min(8, max(2, os.cpu_count() or 4))
+    chunk_size = 32
+    chunks = [differences[i : i + chunk_size] for i in range(0, total, chunk_size)]
+    ordered: list[list[ComparisonInspection] | None] = [None] * len(chunks)
+
+    def _run_chunk(cidx: int, chunk: list[FileDifference]) -> tuple[int, list[ComparisonInspection]]:
+        out: list[ComparisonInspection] = []
+        for i, diff in enumerate(chunk):
+            if cancel_check is not None and (i & 7) == 0 and cancel_check():
+                raise OperationCancelled("已取消对照分析")
+            out.append(inspect_difference(diff))
+        return cidx, out
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_chunk, idx, ch) for idx, ch in enumerate(chunks)]
+        for fut in as_completed(futures):
+            if cancel_check is not None and cancel_check():
+                for pending in futures:
+                    pending.cancel()
+                raise OperationCancelled("已取消对照分析")
+            cidx, res = fut.result()
+            ordered[cidx] = res
+            done += len(res)
+            if progress_cb is not None:
+                progress_cb(done, total, f"正在分析译文差异：{done} / {total}")
+
+    results = []
+    for part in ordered:
+        if part:
+            results.extend(part)
     return results
 
 

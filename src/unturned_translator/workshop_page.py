@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import time
 
-from PySide6.QtCore import QEvent, QSettings, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
-    QCheckBox,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -19,17 +19,23 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
-    QRadioButton,
     QSplitter,
-    QTableWidget,
     QTableWidgetItem,
-    QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+)
+from qfluentwidgets import (
+    CheckBox,
+    ComboBox,
+    FluentIcon,
+    LineEdit,
+    RadioButton,
+    SearchLineEdit,
+    TableWidget,
+    TreeWidget,
 )
 
 from .async_worker import BackgroundTaskRunner, LoadingBanner
@@ -52,7 +58,7 @@ from .core.workshop import (
     scan_workshop_entries,
 )
 from .manual_page import ManualQueueItem
-from .ui_style import FlowLayout, SegmentedProgressBar, make_button, make_card, theme_brush
+from .ui_style import FlowLayout, SegmentedProgressBar, disable_smooth_scroll, make_button, make_card, theme_brush
 
 
 _STATUS_FILTERS = (
@@ -85,8 +91,8 @@ class ExcelExportDialog(QDialog):
         # Scope
         scope_box = QGroupBox("导出文件范围")
         scope_layout = QVBoxLayout(scope_box)
-        self.scope_checked = QRadioButton(f"仅导出已勾选的文件（{checked_count} 个）")
-        self.scope_visible = QRadioButton(f"导出当前筛选列表全部文件（{visible_count} 个）")
+        self.scope_checked = RadioButton(f"仅导出已勾选的文件（{checked_count} 个）")
+        self.scope_visible = RadioButton(f"导出当前筛选列表全部文件（{visible_count} 个）")
         if checked_count > 0:
             self.scope_checked.setChecked(True)
         else:
@@ -98,25 +104,25 @@ class ExcelExportDialog(QDialog):
         # Row filter
         row_box = QGroupBox("导出条目内容")
         row_layout = QVBoxLayout(row_box)
-        self.row_filter = QComboBox()
-        self.row_filter.addItem("全部非空条目", "all")
-        self.row_filter.addItem("仅未翻译条目", "untranslated")
-        self.row_filter.addItem("仅已翻译条目", "translated")
+        self.row_filter = ComboBox()
+        self.row_filter.addItem("全部非空条目", userData="all")
+        self.row_filter.addItem("仅未翻译条目", userData="untranslated")
+        self.row_filter.addItem("仅已翻译条目", userData="translated")
         if has_review_context:
-            self.row_filter.addItem("仅版本对照修改/新增条目", "changed_or_added")
+            self.row_filter.addItem("仅版本对照修改/新增条目", userData="changed_or_added")
         row_layout.addWidget(self.row_filter)
 
         # Column picker
         col_box = QGroupBox("选择导出列（保留“相对路径、键名、中文译文”即可直接导回）")
         col_layout = QVBoxLayout(col_box)
-        self.column_checks: dict[str, QCheckBox] = {}
+        self.column_checks: dict[str, CheckBox] = {}
         default_checked = {"relative_path", "key", "english", "chinese", "entry_status"}
         if has_review_context:
             default_checked |= {"old_english", "old_chinese"}
         for code, label, _required in EXCEL_COLUMNS:
             if code in {"old_english", "old_chinese"} and not has_review_context:
                 continue
-            cb = QCheckBox(label)
+            cb = CheckBox(label)
             cb.setChecked(code in default_checked)
             self.column_checks[code] = cb
             col_layout.addWidget(cb)
@@ -154,7 +160,7 @@ class ExcelImportPreviewDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
 
-        self.overwrite_check = QCheckBox("覆盖已有中文译文（不勾选则仅填充空白或英文占位项）")
+        self.overwrite_check = CheckBox("覆盖已有中文译文（不勾选则仅填充空白或英文占位项）")
         self.overwrite_check.setChecked(True)
         self.overwrite_check.toggled.connect(self._recompute)
 
@@ -265,12 +271,12 @@ class SchinesePackExportDialog(QDialog):
         scope_layout = QVBoxLayout(scope_box)
         self._scope_group = QButtonGroup(self)
         root_display = self._root.name or str(self._root)
-        self.radio_all = QRadioButton(f"整个父文件夹（{root_display} 内全部 Schinese.dat）")
+        self.radio_all = RadioButton(f"整个父文件夹（{root_display} 内全部 Schinese.dat）")
         has_sub = current_subfolder is not None and current_subfolder != Path(".")
         sub_text = str(current_subfolder) if has_sub else "未选中子目录"
-        self.radio_sub = QRadioButton(f"仅当前选中子目录：{sub_text}")
-        self.radio_checked = QRadioButton(f"仅已勾选项目（已勾选 {len(checked_entries)} 项）")
-        self.radio_visible = QRadioButton(f"仅当前筛选列表（当前显示 {len(visible_entries)} 项）")
+        self.radio_sub = RadioButton(f"仅当前选中子目录：{sub_text}")
+        self.radio_checked = RadioButton(f"仅已勾选项目（已勾选 {len(checked_entries)} 项）")
+        self.radio_visible = RadioButton(f"仅当前筛选列表（当前显示 {len(visible_entries)} 项）")
 
         self.radio_sub.setEnabled(has_sub)
         self.radio_checked.setEnabled(bool(checked_entries))
@@ -290,17 +296,17 @@ class SchinesePackExportDialog(QDialog):
         # Filter & output options
         opt_box = QGroupBox("过滤与输出方式")
         opt_layout = QVBoxLayout(opt_box)
-        self.skip_placeholder_check = QCheckBox("跳过“仅英文占位”的未翻译 Schinese.dat（推荐）")
+        self.skip_placeholder_check = CheckBox("跳过“仅英文占位”的未翻译 Schinese.dat（推荐）")
         self.skip_placeholder_check.setChecked(True)
-        self.include_orphans_check = QCheckBox("包含无同目录 English.dat 的独立 Schinese.dat")
+        self.include_orphans_check = CheckBox("包含无同目录 English.dat 的独立 Schinese.dat")
         self.include_orphans_check.setChecked(True)
 
         mode_row = QHBoxLayout()
         mode_row.setContentsMargins(0, 2, 0, 2)
         mode_row.addWidget(QLabel("输出形式："))
         self._mode_group = QButtonGroup(self)
-        self.mode_folder = QRadioButton("导出为文件夹（保留目录结构）")
-        self.mode_zip = QRadioButton("打包为 .zip 压缩包")
+        self.mode_folder = RadioButton("导出为文件夹（保留目录结构）")
+        self.mode_zip = RadioButton("打包为 .zip 压缩包")
         self.mode_folder.setChecked(True)
         self._mode_group.addButton(self.mode_folder)
         self._mode_group.addButton(self.mode_zip)
@@ -308,9 +314,9 @@ class SchinesePackExportDialog(QDialog):
         mode_row.addWidget(self.mode_zip)
         mode_row.addStretch(1)
 
-        self.wrap_root_check = QCheckBox(f"在输出中保留顶层目录名（{root_display}/...）")
+        self.wrap_root_check = CheckBox(f"在输出中保留顶层目录名（{root_display}/...）")
         self.wrap_root_check.setChecked(True)
-        self.overwrite_check = QCheckBox("目标文件夹已有同名 Schinese.dat 时直接覆盖")
+        self.overwrite_check = CheckBox("目标文件夹已有同名 Schinese.dat 时直接覆盖")
         self.overwrite_check.setChecked(True)
 
         opt_layout.addWidget(self.skip_placeholder_check)
@@ -466,8 +472,8 @@ class ClearChineseDialog(QDialog):
 
         scope_box = QGroupBox("选择清除范围")
         scope_layout = QVBoxLayout(scope_box)
-        self.radio_sub = QRadioButton(f"仅清除当前选中的目录：{current_subfolder if current_subfolder else '（根）'}")
-        self.radio_all = QRadioButton(f"清除整个父文件夹：{root}")
+        self.radio_sub = RadioButton(f"仅清除当前选中的目录：{current_subfolder if current_subfolder else '（根）'}")
+        self.radio_all = RadioButton(f"清除整个父文件夹：{root}")
         if current_subfolder is not None and current_subfolder != Path("."):
             self.radio_sub.setChecked(True)
         else:
@@ -540,6 +546,15 @@ class WorkshopPage(QWidget):
         self._selected_folder: Path | None = None
         self._comparison_mode = False
         self._comparison_differences: dict[Path, FileDifference] = {}
+        self._last_folder_apply_ts = 0.0
+        self._folder_debounce_timer = QTimer(self)
+        self._folder_debounce_timer.setSingleShot(True)
+        self._folder_debounce_timer.setInterval(55)
+        self._folder_debounce_timer.timeout.connect(self._flush_folder_selection)
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.setInterval(90)
+        self._search_debounce_timer.timeout.connect(self._apply_filters)
 
         if self.manual_page is not None:
             self.manual_page.file_saved.connect(self._on_manual_file_saved)
@@ -549,13 +564,13 @@ class WorkshopPage(QWidget):
         path_layout = QHBoxLayout(path_card)
         path_layout.setContentsMargins(12, 10, 12, 10)
         path_layout.setSpacing(8)
-        self.workshop_path = QLineEdit()
+        self.workshop_path = LineEdit()
         self.workshop_path.setPlaceholderText("选择 Unturned Workshop / Bundles 父文件夹…")
         last_folder = str(self._settings.value("workshop/root", ""))
         if last_folder:
             self.workshop_path.setText(last_folder)
-        self.browse_btn = make_button("浏览…", self._browse_root)
-        self.scan_btn = make_button("扫描刷新", self.scan, variant="primary")
+        self.browse_btn = make_button("浏览…", self._browse_root, icon=FluentIcon.FOLDER)
+        self.scan_btn = make_button("扫描刷新", self.scan, variant="primary", icon=FluentIcon.SYNC)
         path_layout.addWidget(QLabel("父文件夹"))
         path_layout.addWidget(self.workshop_path, 1)
         path_layout.addWidget(self.browse_btn)
@@ -583,27 +598,32 @@ class WorkshopPage(QWidget):
             "打开人工汉化",
             self.open_in_manual,
             variant="primary",
+            icon=FluentIcon.EDIT,
             tooltip="将已勾选项目（未勾选则用当前选中行）送入“人工汉化”页逐份编辑",
         )
         self.export_excel_btn = make_button(
             "导出 Excel…",
             self.export_excel,
+            icon=FluentIcon.DOWNLOAD,
             tooltip="将勾选或筛选项目导出为 .xlsx，可自选导出列与条目范围",
         )
         self.import_excel_btn = make_button(
             "导入 Excel…",
             self.import_excel,
+            icon=FluentIcon.FOLDER_ADD,
             tooltip="读取编辑好的 .xlsx 文件，校验后批量写回 Schinese.dat（覆盖前自动备份）",
         )
         self.export_pack_btn = make_button(
             "导出纯汉化包…",
             self.export_schinese_only,
+            icon=FluentIcon.ZIP_FOLDER,
             tooltip="仅导出 Schinese.dat 并保持原目录结构（支持文件夹或 .zip），用于发布精简覆盖汉化包",
         )
         self.clear_zh_btn = make_button(
             "批量清除中文文件…",
             self.clear_chinese_files,
             variant="danger",
+            icon=FluentIcon.DELETE,
             tooltip="批量删除当前目录或整个父文件夹下的 Schinese.dat（不触碰 English.dat）",
         )
         for btn in (
@@ -618,15 +638,16 @@ class WorkshopPage(QWidget):
         # Filter & selection bar
         filter_bar = QHBoxLayout()
         filter_bar.setSpacing(8)
-        self.status_filter = QComboBox()
+        self.status_filter = ComboBox()
+        self.status_filter.setMinimumWidth(168)
         for code, label in _STATUS_FILTERS:
-            self.status_filter.addItem(label, code)
+            self.status_filter.addItem(label, userData=code)
         self.status_filter.currentIndexChanged.connect(self._apply_filters)
 
-        self.search_input = QLineEdit()
+        self.search_input = SearchLineEdit()
         self.search_input.setClearButtonEnabled(True)
         self.search_input.setPlaceholderText("按路径关键词筛选…")
-        self.search_input.textChanged.connect(self._apply_filters)
+        self.search_input.textChanged.connect(lambda _t: self._search_debounce_timer.start())
 
         filter_bar.addWidget(QLabel("状态："))
         filter_bar.addWidget(self.status_filter)
@@ -642,7 +663,10 @@ class WorkshopPage(QWidget):
         self.progress_bar.setHidden(True)
 
         # Left pane: Folder Tree
-        self.folder_tree = QTreeWidget()
+        self.folder_tree = TreeWidget()
+        self.folder_tree.setBorderVisible(True)
+        self.folder_tree.setBorderRadius(8)
+        disable_smooth_scroll(self.folder_tree)
         self.folder_tree.setHeaderLabels(("目录树（已译/总数）",))
         self.folder_tree.setAlternatingRowColors(True)
         self.folder_tree.currentItemChanged.connect(self._on_folder_selected)
@@ -657,7 +681,11 @@ class WorkshopPage(QWidget):
         tree_layout.addWidget(self.folder_tree, 1)
 
         # Right pane: Checkable files table
-        self.table = QTableWidget(0, 4)
+        self.table = TableWidget()
+        self.table.setColumnCount(4)
+        self.table.setBorderVisible(True)
+        self.table.setBorderRadius(8)
+        disable_smooth_scroll(self.table)
         self.table.setHorizontalHeaderLabels(("选择", "English.dat 相对路径", "翻译状态", "进度"))
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
@@ -667,8 +695,11 @@ class WorkshopPage(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(0, 56)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        # Interactive + generous defaults avoids Qt's O(N^2) ResizeToContents recalculation on repopulation
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(2, 156)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(3, 86)
         self.table.itemChanged.connect(self._on_item_check_changed)
         self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
         self.table.viewport().installEventFilter(self)
@@ -891,60 +922,93 @@ class WorkshopPage(QWidget):
         if current is None:
             return
         folder = current.data(0, Qt.ItemDataRole.UserRole)
-        self._selected_folder = folder if isinstance(folder, Path) else Path(".")
+        next_folder = folder if isinstance(folder, Path) else Path(".")
+        if next_folder == self._selected_folder and not self._folder_debounce_timer.isActive():
+            return
+        self._selected_folder = next_folder
+        # Leading-edge immediate response on single clicks; coalesce rapid multi-clicks so GUI never stalls
+        now = time.monotonic()
+        if not self._folder_debounce_timer.isActive() and (now - self._last_folder_apply_ts) >= 0.08:
+            self._last_folder_apply_ts = now
+            self._apply_filters()
+        else:
+            self._folder_debounce_timer.start()
+
+    def _flush_folder_selection(self) -> None:
+        self._last_folder_apply_ts = time.monotonic()
         self._apply_filters()
 
-    def _matches_entry(self, entry: WorkshopEntry) -> bool:
-        folder = self._selected_folder or Path(".")
-        if folder != Path("."):
-            entry_dir = entry.relative_path.parent
-            if entry_dir != folder and folder not in entry_dir.parents:
-                return False
-
-        mode = self.status_filter.currentData()
-        if mode == "untranslated_all" and not entry.is_untranslated:
-            return False
-        elif mode == "untranslated_missing" and entry.status is not TranslationStatus.UNTRANSLATED:
-            return False
-        elif mode == "untranslated_placeholder" and entry.status is not TranslationStatus.UNTRANSLATED_PLACEHOLDER:
-            return False
-        elif mode == "partial" and entry.status is not TranslationStatus.PARTIAL:
-            return False
-        elif mode == "translated" and entry.status is not TranslationStatus.TRANSLATED:
-            return False
-        elif mode == "needs_check" and entry.status is not TranslationStatus.NEEDS_CHECK:
-            return False
-
-        keyword = self.search_input.text().strip().casefold()
-        if keyword and keyword not in str(entry.relative_path).casefold():
-            return False
-        return True
-
     def _apply_filters(self) -> None:
-        self._visible_entries = [entry for entry in self._all_entries if self._matches_entry(entry)]
-        self.table.blockSignals(True)
-        self.table.setRowCount(len(self._visible_entries))
-        for row, entry in enumerate(self._visible_entries):
-            check_item = QTableWidgetItem("")
-            check_item.setFlags(
-                Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
-            )
-            check_item.setCheckState(
-                Qt.CheckState.Checked if entry.source in self._checked_sources else Qt.CheckState.Unchecked
-            )
-            self.table.setItem(row, 0, check_item)
+        self._folder_debounce_timer.stop()
+        self._search_debounce_timer.stop()
+        folder = self._selected_folder or Path(".")
+        folder_parts = () if folder == Path(".") else folder.parts
+        folder_depth = len(folder_parts)
+        mode = self.status_filter.currentData()
+        keyword = self.search_input.text().strip().casefold()
 
-            path_item = QTableWidgetItem(str(entry.relative_path))
-            path_item.setToolTip(str(entry.source))
-            status_item = QTableWidgetItem(str(entry.status))
-            progress_item = QTableWidgetItem(entry.progress_text)
-            tint = self._status_tint(entry.status)
-            if tint is not None:
-                status_item.setBackground(tint)
-            self.table.setItem(row, 1, path_item)
-            self.table.setItem(row, 2, status_item)
-            self.table.setItem(row, 3, progress_item)
-        self.table.blockSignals(False)
+        visible: list[WorkshopEntry] = []
+        for entry in self._all_entries:
+            if folder_depth:
+                eparts = entry.relative_path.parent.parts
+                if len(eparts) < folder_depth or eparts[:folder_depth] != folder_parts:
+                    continue
+            if mode != "all":
+                if mode == "untranslated_all" and not entry.is_untranslated:
+                    continue
+                elif mode == "untranslated_missing" and entry.status is not TranslationStatus.UNTRANSLATED:
+                    continue
+                elif mode == "untranslated_placeholder" and entry.status is not TranslationStatus.UNTRANSLATED_PLACEHOLDER:
+                    continue
+                elif mode == "partial" and entry.status is not TranslationStatus.PARTIAL:
+                    continue
+                elif mode == "translated" and entry.status is not TranslationStatus.TRANSLATED:
+                    continue
+                elif mode == "needs_check" and entry.status is not TranslationStatus.NEEDS_CHECK:
+                    continue
+            if keyword and keyword not in str(entry.relative_path).casefold():
+                continue
+            visible.append(entry)
+
+        self._visible_entries = visible
+
+        tint_map = {
+            TranslationStatus.TRANSLATED: theme_brush("success"),
+            TranslationStatus.PARTIAL: theme_brush("warning"),
+            TranslationStatus.UNTRANSLATED_PLACEHOLDER: theme_brush("orange"),
+            TranslationStatus.NEEDS_CHECK: theme_brush("danger"),
+        }
+        check_flags = (
+            Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+        )
+        checked_sources = self._checked_sources
+
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
+        try:
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(visible))
+            for row, entry in enumerate(visible):
+                check_item = QTableWidgetItem("")
+                check_item.setFlags(check_flags)
+                check_item.setCheckState(
+                    Qt.CheckState.Checked if entry.source in checked_sources else Qt.CheckState.Unchecked
+                )
+                self.table.setItem(row, 0, check_item)
+
+                path_item = QTableWidgetItem(str(entry.relative_path))
+                path_item.setToolTip(str(entry.source))
+                status_item = QTableWidgetItem(str(entry.status))
+                progress_item = QTableWidgetItem(entry.progress_text)
+                tint = tint_map.get(entry.status)
+                if tint is not None:
+                    status_item.setBackground(tint)
+                self.table.setItem(row, 1, path_item)
+                self.table.setItem(row, 2, status_item)
+                self.table.setItem(row, 3, progress_item)
+        finally:
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
         self._update_summary()
 
     @staticmethod
@@ -1240,7 +1304,11 @@ class WorkshopPage(QWidget):
     def _refresh_current_entries(self) -> None:
         if not self._all_entries:
             return
-        self._all_entries = [inspect_workshop_file(e.source, e.relative_path) for e in self._all_entries]
+        if len(self._all_entries) >= 48:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                self._all_entries = list(pool.map(lambda e: inspect_workshop_file(e.source, e.relative_path), self._all_entries))
+        else:
+            self._all_entries = [inspect_workshop_file(e.source, e.relative_path) for e in self._all_entries]
         self._rebuild_folder_tree()
         self._apply_filters()
 

@@ -25,8 +25,6 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -34,23 +32,30 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QListView,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
-    QPushButton,
     QScrollArea,
     QSplitter,
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
-    QTableView,
-    QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+)
+from qfluentwidgets import (
+    CheckBox,
+    ComboBox,
+    FluentIcon,
+    LineEdit,
+    SearchLineEdit,
+    SegmentedWidget,
+    TableView,
+    TransparentToolButton,
+    TreeWidget,
 )
 
 from .asset_detail_sheet import AssetDetailSheet
@@ -75,7 +80,7 @@ from .core.icons import (
 from .core.steam import default_icons_save_dir
 from .core.unity_assets import resolve_asset_preview
 from .icon_renderer import PreparedIconRender, get_shared_icon_renderer, prepare_icon_render
-from .ui_style import FlowLayout, get_active_palette, get_active_theme, make_button, make_card
+from .ui_style import FlowLayout, disable_smooth_scroll, get_active_palette, is_dark_mode, make_button, make_card
 
 
 _CARD_DIMENSIONS: dict[str, tuple[int, int]] = {
@@ -103,6 +108,20 @@ class _AssetListModel(QAbstractTableModel):
         self.beginResetModel()
         self._records = records
         self.endResetModel()
+
+    def update_records(self, updated: list[AssetRecord]) -> bool:
+        if not updated or not self._records:
+            return False
+        by_key = {r.key: r for r in updated}
+        changed_any = False
+        last_col = len(self._HEADERS) - 1
+        for row, rec in enumerate(self._records):
+            fresh = by_key.get(rec.key)
+            if fresh is not None:
+                self._records[row] = fresh
+                self.dataChanged.emit(self.index(row, 0), self.index(row, last_col))
+                changed_any = True
+        return changed_any
 
     def record_at(self, row: int) -> AssetRecord | None:
         if 0 <= row < len(self._records):
@@ -159,6 +178,33 @@ class _AssetCardDelegate(QStyledItemDelegate):
         self._record_icons: dict[str, Path] = {}
         self._pix_cache: OrderedDict[tuple[str, int, int], QPixmap] = OrderedDict()
         self._max_cache = 450
+        self._cached_font_key: tuple[str, int, int] | None = None
+        self._ph_font = QFont()
+        self._bp_font = QFont()
+        self._name_font = QFont()
+        self._sub_font = QFont()
+        self._fm_name = QFontMetrics(self._name_font)
+        self._fm_sub = QFontMetrics(self._sub_font)
+
+    def _ensure_fonts(self, base_font: QFont) -> None:
+        key = (base_font.family(), base_font.pixelSize(), base_font.pointSize())
+        if key == self._cached_font_key:
+            return
+        self._cached_font_key = key
+        self._name_font = QFont(base_font)
+        self._name_font.setBold(True)
+        self._sub_font = QFont(base_font)
+        if base_font.pixelSize() > 0:
+            self._sub_font.setPixelSize(max(10, base_font.pixelSize() - 1))
+        else:
+            self._sub_font.setPointSize(max(8, base_font.pointSize() - 1))
+        self._ph_font = QFont(self._sub_font)
+        self._ph_font.setBold(True)
+        self._bp_font = QFont(base_font)
+        self._bp_font.setPointSize(7)
+        self._bp_font.setBold(True)
+        self._fm_name = QFontMetrics(self._name_font)
+        self._fm_sub = QFontMetrics(self._sub_font)
 
     def set_card_size_code(self, code: str) -> None:
         self._card_size = _CARD_DIMENSIONS.get(code, _CARD_DIMENSIONS["medium"])
@@ -190,7 +236,7 @@ class _AssetCardDelegate(QStyledItemDelegate):
             box_w,
             box_h,
             Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
+            Qt.TransformationMode.FastTransformation,
         )
         cache_key = (record_key, box_w, box_h)
         self._pix_cache[cache_key] = pix
@@ -235,19 +281,19 @@ class _AssetCardDelegate(QStyledItemDelegate):
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        self._ensure_fonts(option.font)
 
-        is_dark = get_active_theme().mode == "dark"
+        is_dark = is_dark_mode()
         pal = get_active_palette()
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
 
         rect = option.rect.adjusted(5, 5, -5, -5)
-        card_bg = QColor("#1e293b" if is_dark else "#ffffff")
-        thumb_bg = QColor("#131c31" if is_dark else "#f1f5f9")
-        border_col = QColor(pal.accent) if (selected or hovered) else QColor("#334155" if is_dark else "#d9e2ec")
-        text_main = QColor("#f1f5f9" if is_dark else "#0f172a")
-        text_muted = QColor("#94a3b8" if is_dark else "#64748b")
+        card_bg = QColor("#2b2b30" if is_dark else "#ffffff")
+        thumb_bg = QColor("#202026" if is_dark else "#f1f5f9")
+        border_col = QColor(pal.accent) if (selected or hovered) else QColor("#42424d" if is_dark else "#cbd5e1")
+        text_main = QColor("#f3f4f6" if is_dark else "#0f172a")
+        text_muted = QColor("#a1a1aa" if is_dark else "#5c6b7f")
 
         # Card surface
         painter.setPen(QPen(border_col, 2.0 if (selected or hovered) else 1.0))
@@ -278,10 +324,7 @@ class _AssetCardDelegate(QStyledItemDelegate):
             pill = QRect(thumb_rect.center().x() - 36, thumb_rect.center().y() - 15, 72, 30)
             painter.setBrush(badge_bg)
             painter.drawRoundedRect(pill, 6, 6)
-            ph_font = QFont(option.font)
-            ph_font.setBold(True)
-            ph_font.setPointSize(max(8, ph_font.pointSize() - 1))
-            painter.setFont(ph_font)
+            painter.setFont(self._ph_font)
             painter.setPen(QColor(rec.rarity_color))
             painter.drawText(thumb_rect, Qt.AlignmentFlag.AlignCenter, rec.type_label[:6])
 
@@ -291,29 +334,22 @@ class _AssetCardDelegate(QStyledItemDelegate):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(pal.accent))
             painter.drawRoundedRect(bp_rect, 4, 4)
-            bp_font = QFont(option.font)
-            bp_font.setPointSize(7)
-            bp_font.setBold(True)
-            painter.setFont(bp_font)
+            painter.setFont(self._bp_font)
             painter.setPen(QColor("#ffffff"))
             painter.drawText(bp_rect, Qt.AlignmentFlag.AlignCenter, "配方")
 
         # Title (Display Name)
-        name_font = QFont(option.font)
-        name_font.setBold(True)
-        painter.setFont(name_font)
+        painter.setFont(self._name_font)
         painter.setPen(text_main)
-        fm_name = QFontMetrics(name_font)
+        fm_name = self._fm_name
         name_rect = QRect(rect.left() + 9, thumb_rect.bottom() + 7, rect.width() - 18, fm_name.height() + 2)
         elided_name = fm_name.elidedText(rec.display_name, Qt.TextElideMode.ElideRight, name_rect.width())
         painter.drawText(name_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_name)
 
         # Secondary English subtitle (if translated) or type
-        sub_font = QFont(option.font)
-        sub_font.setPointSize(max(8, sub_font.pointSize() - 1))
-        painter.setFont(sub_font)
+        painter.setFont(self._sub_font)
         painter.setPen(text_muted)
-        fm_sub = QFontMetrics(sub_font)
+        fm_sub = self._fm_sub
         sub_text = rec.english_name if (rec.chinese_name and rec.english_name != rec.chinese_name) else rec.type_label
         sub_rect = QRect(rect.left() + 9, name_rect.bottom() + 1, rect.width() - 18, fm_sub.height() + 1)
         painter.drawText(
@@ -358,8 +394,10 @@ class _FilterOptionsDrawer(QWidget):
         head = QHBoxLayout()
         title = QLabel("筛选与浏览选项")
         title.setObjectName("sectionTitle")
+        close_btn = TransparentToolButton(FluentIcon.CLOSE, self)
+        close_btn.clicked.connect(self.slide_close)
         head.addWidget(title, 1)
-        head.addWidget(make_button("✕", self.slide_close, variant="subtle"))
+        head.addWidget(close_btn)
         outer.addLayout(head)
 
         scroll = QScrollArea()
@@ -371,27 +409,27 @@ class _FilterOptionsDrawer(QWidget):
 
         # Origin filter
         layout.addWidget(QLabel("资产来源："))
-        self.origin_combo = QComboBox()
-        self.origin_combo.addItem("全部来源（模组 + 原版）", "all")
-        self.origin_combo.addItem("仅当前模组 / 地图", "mod")
-        self.origin_combo.addItem("仅游戏本体原版", "vanilla")
+        self.origin_combo = ComboBox()
+        self.origin_combo.addItem("全部来源（模组 + 原版）", userData="all")
+        self.origin_combo.addItem("仅当前模组 / 地图", userData="mod")
+        self.origin_combo.addItem("仅游戏本体原版", userData="vanilla")
         self.origin_combo.currentIndexChanged.connect(lambda *_a: self.filters_changed.emit())
         layout.addWidget(self.origin_combo)
 
         # Rarity filter
         layout.addWidget(QLabel("稀有度筛选："))
-        self.rarity_combo = QComboBox()
-        self.rarity_combo.addItem("全部稀有度", "all")
+        self.rarity_combo = ComboBox()
+        self.rarity_combo.addItem("全部稀有度", userData="all")
         for r in RARITY_ORDER:
-            self.rarity_combo.addItem(RARITY_LABELS[r], r)
+            self.rarity_combo.addItem(RARITY_LABELS[r], userData=r)
         self.rarity_combo.currentIndexChanged.connect(lambda *_a: self.filters_changed.emit())
         layout.addWidget(self.rarity_combo)
 
         # Feature checkboxes
         layout.addWidget(QLabel("特征筛选："))
-        self.only_bp_check = QCheckBox("仅显示含合成/修理/拆解配方")
-        self.only_icon_check = QCheckBox("仅显示有 2D 图标的资产")
-        self.only_zh_check = QCheckBox("仅显示已汉化中文名称")
+        self.only_bp_check = CheckBox("仅显示含合成/修理/拆解配方")
+        self.only_icon_check = CheckBox("仅显示有 2D 图标的资产")
+        self.only_zh_check = CheckBox("仅显示已汉化中文名称")
         for cb in (self.only_bp_check, self.only_icon_check, self.only_zh_check):
             cb.toggled.connect(lambda *_a: self.filters_changed.emit())
             layout.addWidget(cb)
@@ -403,10 +441,10 @@ class _FilterOptionsDrawer(QWidget):
 
         # Card size
         layout.addWidget(QLabel("图鉴卡片尺寸："))
-        self.size_combo = QComboBox()
-        self.size_combo.addItem("紧凑 (小卡)", "small")
-        self.size_combo.addItem("标准 (中卡)", "medium")
-        self.size_combo.addItem("宽敞 (大卡)", "large")
+        self.size_combo = ComboBox()
+        self.size_combo.addItem("紧凑 (小卡)", userData="small")
+        self.size_combo.addItem("标准 (中卡)", userData="medium")
+        self.size_combo.addItem("宽敞 (大卡)", userData="large")
         saved_size = str(self._settings.value("prefs/browser_card_size", "medium"))
         sidx = self.size_combo.findData(saved_size)
         self.size_combo.setCurrentIndex(sidx if sidx >= 0 else 1)
@@ -415,15 +453,15 @@ class _FilterOptionsDrawer(QWidget):
 
         # Quick switches synced with Settings
         layout.addWidget(QLabel("快捷开关（与「设置」页同步）："))
-        self.merge_vanilla_check = QCheckBox("合并游戏本体原版资产（用于解析原版材料）")
+        self.merge_vanilla_check = CheckBox("合并游戏本体原版资产（用于解析原版材料）")
         self.merge_vanilla_check.setChecked(_read_bool(self._settings, "prefs/browser_merge_vanilla", True))
         self.merge_vanilla_check.toggled.connect(self._on_merge_toggled)
 
-        self.preview_3d_check = QCheckBox("详情页启用 3D 模型预览")
+        self.preview_3d_check = CheckBox("详情页启用 3D 模型预览")
         self.preview_3d_check.setChecked(_read_bool(self._settings, "prefs/preview_3d", True))
         self.preview_3d_check.toggled.connect(self._on_preview_toggled)
 
-        self.preview_2d_check = QCheckBox("详情页启用 2D 图片预览")
+        self.preview_2d_check = CheckBox("详情页启用 2D 图片预览")
         self.preview_2d_check.setChecked(_read_bool(self._settings, "prefs/preview_icons", True))
         self.preview_2d_check.toggled.connect(self._on_preview_toggled)
 
@@ -548,7 +586,7 @@ class _FilterOptionsDrawer(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        alpha = 120 if get_active_theme().mode == "dark" else 75
+        alpha = 120 if is_dark_mode() else 75
         painter.fillRect(self.rect(), QColor(10, 15, 28, alpha))
 
     def mousePressEvent(self, event) -> None:
@@ -586,9 +624,9 @@ class MultiSourcePickerDialog(QDialog):
         hint.setWordWrap(True)
         hint.setObjectName("mutedHint")
 
-        self.search_input = QLineEdit()
+        self.search_input = SearchLineEdit()
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setPlaceholderText("🔍 筛选模组名、地图名或创意工坊 ID…")
+        self.search_input.setPlaceholderText("筛选模组名、地图名或创意工坊 ID…")
         self.search_input.textChanged.connect(self._filter_list)
 
         self.list_widget = QListWidget()
@@ -737,7 +775,7 @@ class AssetBrowserPage(QWidget):
         self._stream_saved = 0
         self._stream_last_btn_update = 0.0
         self._stream_timer = QTimer(self)
-        self._stream_timer.setInterval(16)
+        self._stream_timer.setInterval(30)
         self._stream_timer.timeout.connect(self._drain_icon_stream)
         self._scroll_prio_timer = QTimer(self)
         self._scroll_prio_timer.setSingleShot(True)
@@ -760,21 +798,23 @@ class AssetBrowserPage(QWidget):
 
         row1 = QHBoxLayout()
         row1.setSpacing(8)
-        self.root_input = QLineEdit()
+        self.root_input = LineEdit()
         self.root_input.setPlaceholderText("选择或输入 Unturned 模组 / 地图目录（点击“选择模组/地图…”支持多选联合索引）…")
         self.root_input.textEdited.connect(self._on_root_input_edited)
 
         self.pick_sources_btn = make_button(
             "选择模组/地图…",
             self.open_source_picker,
+            icon=FluentIcon.TILES,
             tooltip="从已安装的地图、创意工坊模组与自定义目录中多选联合索引（支持跨模组配方解析）",
         )
         self.browse_btn = make_button(
             "添加目录…",
             self._browse_root,
+            icon=FluentIcon.FOLDER,
             tooltip="浏览文件夹并添加到当前待索引目录列表",
         )
-        self.scan_btn = make_button("扫描索引", self.scan, variant="primary")
+        self.scan_btn = make_button("扫描索引", self.scan, variant="primary", icon=FluentIcon.SYNC)
         row1.addWidget(QLabel("资产目录"))
         row1.addWidget(self.root_input, 1)
         row1.addWidget(self.pick_sources_btn)
@@ -805,27 +845,31 @@ class AssetBrowserPage(QWidget):
         row2 = QHBoxLayout()
         row2.setSpacing(8)
         self.toggle_cat_btn = make_button("隐藏分类", self._toggle_category_pane, variant="subtle")
-        self.search_input = QLineEdit()
+        self.search_input = SearchLineEdit()
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setPlaceholderText("🔍 快速搜索：中文名 / 英文名 / 物品 ID / GUID …")
+        self.search_input.setPlaceholderText("快速搜索：中文名 / 英文名 / 物品 ID / GUID …")
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(120)
         self._search_timer.timeout.connect(self._apply_filters)
         self.search_input.textChanged.connect(lambda _t: self._search_timer.start())
 
-        self.view_grid_btn = make_button("网格图鉴", lambda: self._set_view_mode("grid"), variant="primary")
-        self.view_list_btn = make_button("列表", lambda: self._set_view_mode("list"), variant="subtle")
+        self.view_mode_seg = SegmentedWidget()
+        self.view_mode_seg.addItem("grid", "网格图鉴", lambda: self._set_view_mode("grid"), icon=FluentIcon.TILES)
+        self.view_mode_seg.addItem("list", "列表", lambda: self._set_view_mode("list"), icon=FluentIcon.VIEW)
+        self.view_mode_seg.setCurrentItem("grid")
         self.gen_icons_btn = make_button(
             "生成 2D 图标",
             self.generate_icons_for_visible,
             variant="subtle",
+            icon=FluentIcon.PHOTO,
             tooltip="扫描后将自动在后台流式生成缺失的 2D 图标（按 GUID 保存至同级 Icons 目录）；点击可随时停止或手动重新生成",
         )
         self.gen_icons_btn.setEnabled(False)
         self.filter_drawer_btn = make_button(
-            "⚙ 筛选与选项",
+            "筛选与选项",
             self.open_filter_drawer,
+            icon=FluentIcon.FILTER,
             tooltip="打开右侧筛选与浏览选项抽屉（稀有度、来源、卡片尺寸、3D/2D 开关）",
         )
         self.count_pill = QLabel("未加载资产")
@@ -833,8 +877,7 @@ class AssetBrowserPage(QWidget):
 
         row2.addWidget(self.toggle_cat_btn)
         row2.addWidget(self.search_input, 1)
-        row2.addWidget(self.view_grid_btn)
-        row2.addWidget(self.view_list_btn)
+        row2.addWidget(self.view_mode_seg)
         row2.addWidget(self.gen_icons_btn)
         row2.addWidget(self.filter_drawer_btn)
         row2.addWidget(self.count_pill)
@@ -848,7 +891,10 @@ class AssetBrowserPage(QWidget):
         self.loading_banner.cancel_requested.connect(self._cancel_active_task)
 
         # --- Main Spacious Canvas ---
-        self.category_tree = QTreeWidget()
+        self.category_tree = TreeWidget()
+        self.category_tree.setBorderVisible(True)
+        self.category_tree.setBorderRadius(8)
+        disable_smooth_scroll(self.category_tree)
         self.category_tree.setHeaderLabels(("分类浏览",))
         self.category_tree.setAlternatingRowColors(True)
         self.category_tree.currentItemChanged.connect(self._on_category_changed)
@@ -877,7 +923,10 @@ class AssetBrowserPage(QWidget):
         self.grid_view.clicked.connect(self._on_item_clicked)
         self.grid_view.verticalScrollBar().valueChanged.connect(lambda _v: self._scroll_prio_timer.start())
 
-        self.table_view = QTableView()
+        self.table_view = TableView()
+        self.table_view.setBorderVisible(True)
+        self.table_view.setBorderRadius(8)
+        disable_smooth_scroll(self.table_view)
         self.table_view.setModel(self.model)
         self.table_view.verticalHeader().setVisible(False)
         self.table_view.setAlternatingRowColors(True)
@@ -941,6 +990,7 @@ class AssetBrowserPage(QWidget):
         self.detail_sheet = AssetDetailSheet(self)
         self.detail_sheet.open_in_manual_requested.connect(self.open_in_manual_requested.emit)
         self.detail_sheet.icon_generated.connect(self._on_single_icon_generated)
+        self.detail_sheet.record_localization_updated.connect(self._on_detail_record_refreshed)
         self.detail_sheet.notify_requested.connect(self.notify_requested.emit)
 
         self.refresh_quick_sources()
@@ -969,20 +1019,27 @@ class AssetBrowserPage(QWidget):
         self._record_icons = {}
         icons_dir = self._configured_icons_dir()
         icons_root = Path(icons_dir) if icons_dir else None
+        has_legacy_index = bool(self._icon_by_cat or self._icon_lookup)
         game_text = str(self._settings.value("paths/unturned_game", "")).strip()
         ws_text = str(self._settings.value("paths/unturned_workshop", "")).strip()
-        game_root = Path(game_text) if game_text else None
-        ws_root = Path(ws_text) if ws_text else None
+        game_root = Path(game_text) if (has_legacy_index and game_text) else None
+        ws_root = Path(ws_text) if (has_legacy_index and ws_text) else None
         if self._catalog is not None and icons_root is not None:
+            by_guid = self._icon_by_guid
+            # Fast O(N) pure-RAM lookup for GUID-named icons; avoid thousands of Path.resolve()/stat calls on GUI thread
             for rec in self._catalog.records:
                 norm_guid = normalize_guid(rec.guid)
-                hit: Path | None = self._icon_by_guid.get(norm_guid) if norm_guid else None
-                if hit is None:
-                    cat = detect_icon_category(
-                        rec.folder,
-                        game_root=game_root,
-                        workshop_root=ws_root,
-                        origin=rec.origin,
+                hit: Path | None = by_guid.get(norm_guid) if norm_guid else None
+                if hit is None and (has_legacy_index or not norm_guid):
+                    cat = (
+                        detect_icon_category(
+                            rec.folder,
+                            game_root=game_root,
+                            workshop_root=ws_root,
+                            origin=rec.origin,
+                        )
+                        if (has_legacy_index or not norm_guid)
+                        else ""
                     )
                     hit = find_icon_for_asset(
                         icons_root,
@@ -991,13 +1048,37 @@ class AssetBrowserPage(QWidget):
                         asset_folder_name=rec.folder.name,
                         asset_id=rec.asset_id,
                         asset_path=rec.folder,
-                        by_guid=self._icon_by_guid,
+                        by_guid=by_guid,
                         by_cat=self._icon_by_cat,
                         flat=self._icon_lookup,
                     )
                 if hit is not None:
                     self._record_icons[rec.key] = hit
         self.card_delegate.set_icon_lookup(self._icon_lookup, self._record_icons)
+
+    def _on_detail_record_refreshed(self, rec: AssetRecord) -> None:
+        if self.model.update_records([rec]):
+            self.grid_view.viewport().update()
+
+    def refresh_localization_for_file(self, file_path: Path) -> None:
+        """Immediately refresh asset localization in memory & UI when ManualPage saves a Schinese.dat."""
+        if self._catalog is None:
+            return
+        folder = Path(file_path).parent if Path(file_path).suffix else Path(file_path)
+        updated = self._catalog.refresh_folder_localization(folder)
+        if not updated:
+            return
+        if self.filter_drawer.only_zh_check.isChecked():
+            self._apply_filters()
+        else:
+            if self.model.update_records(updated):
+                self.grid_view.viewport().update()
+        self.detail_sheet.refresh_active_localization(updated)
+
+    def refresh_open_detail_if_any(self) -> None:
+        """Re-check disk localization for the currently open detail sheet when returning to this tab."""
+        if self.detail_sheet._is_open:
+            self.detail_sheet.refresh_active_localization(None)
 
     def _on_single_icon_generated(self, record_key: str, saved_path: Path) -> None:
         self._record_icons[record_key] = saved_path
@@ -1181,11 +1262,7 @@ class AssetBrowserPage(QWidget):
     def _set_view_mode(self, mode: str) -> None:
         self._active_view_mode = "list" if mode == "list" else "grid"
         is_grid = self._active_view_mode == "grid"
-        self.view_grid_btn.setProperty("variant", "primary" if is_grid else "subtle")
-        self.view_list_btn.setProperty("variant", "primary" if not is_grid else "subtle")
-        for btn in (self.view_grid_btn, self.view_list_btn):
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+        self.view_mode_seg.setCurrentItem(self._active_view_mode)
         if self._catalog is not None and self.model.rowCount() > 0:
             self.view_stack.setCurrentIndex(0 if is_grid else 1)
 
@@ -1332,24 +1409,34 @@ class AssetBrowserPage(QWidget):
 
         pending: list[tuple[AssetRecord, Path]] = []
         seen_keys: set[str] = set()
+        by_guid = self._icon_by_guid
+        record_icons = self._record_icons
         for rec in candidates:
             if rec.group_code not in visual_groups or rec.key in seen_keys:
                 continue
             seen_keys.add(rec.key)
+            norm_guid = normalize_guid(rec.guid)
+            if not force_overwrite:
+                if rec.key in record_icons:
+                    continue
+                if norm_guid and norm_guid in by_guid:
+                    record_icons[rec.key] = by_guid[norm_guid]
+                    continue
+            cat = (
+                ""
+                if norm_guid
+                else detect_icon_category(rec.folder, game_root=game_root, workshop_root=ws_root, origin=rec.origin)
+            )
             dest = icon_save_path(
                 icons_root,
-                asset_guid=rec.guid,
+                asset_guid=norm_guid or rec.guid,
                 asset_folder_name=rec.folder.name,
                 asset_id=rec.asset_id,
                 asset_path=rec.folder,
-                category=detect_icon_category(rec.folder, game_root=game_root, workshop_root=ws_root, origin=rec.origin),
+                category=cat,
             )
-            if not force_overwrite and (rec.key in self._record_icons or dest.is_file()):
-                if dest.is_file() and rec.key not in self._record_icons:
-                    self._record_icons[rec.key] = dest
-                    norm_guid = normalize_guid(rec.guid)
-                    if norm_guid:
-                        self._icon_by_guid[norm_guid] = dest
+            if not force_overwrite and not norm_guid and dest.is_file():
+                record_icons[rec.key] = dest
                 continue
             pending.append((rec, dest))
 
@@ -1399,7 +1486,13 @@ class AssetBrowserPage(QWidget):
                         continue
                     anchor = rec.english_dat or rec.source_dat
                     try:
-                        data = resolve_asset_preview(anchor, game_root=game_root, attachment_resolver=_resolver)
+                        data = resolve_asset_preview(
+                            anchor,
+                            game_root=game_root,
+                            attachment_resolver=_resolver,
+                            meta=rec.field_map(),
+                            for_icon_only=True,
+                        )
                         prepared = prepare_icon_render(data) if data is not None else None
                     except Exception:  # noqa: BLE001
                         prepared = None
@@ -1438,11 +1531,12 @@ class AssetBrowserPage(QWidget):
             return
 
         renderer = get_shared_icon_renderer()
-        budget_deadline = time.perf_counter() + 0.006  # Strict <= 6 ms GUI frame budget for 60 FPS
         rendered_any = False
         finished = False
+        batch: list[tuple[AssetRecord, Path, PreparedIconRender]] = []
 
-        while time.perf_counter() < budget_deadline:
+        # Pull at most 2 ready icons per 30ms tick (~4.5ms GL budget) so mouse/scroll/clicks remain 60 FPS smooth
+        while len(batch) < 2:
             try:
                 item = self._stream_ready_q.get_nowait()
             except queue.Empty:
@@ -1450,17 +1544,21 @@ class AssetBrowserPage(QWidget):
             if item is None:
                 finished = True
                 break
-            rec, dest, prepared = item
-            self._stream_done += 1
-            img = renderer.render_prepared_and_queue_save(prepared, dest)
-            if img is not None and not img.isNull():
-                self._stream_saved += 1
-                self._record_icons[rec.key] = dest
-                norm_guid = normalize_guid(rec.guid)
-                if norm_guid:
-                    self._icon_by_guid[norm_guid] = dest
-                self.card_delegate.update_record_pixmap(rec.key, dest, img)
-                rendered_any = True
+            batch.append(item)
+
+        if batch:
+            images = renderer.render_prepared_batch([entry[2] for entry in batch])
+            for (rec, dest, _prepared), img in zip(batch, images):
+                self._stream_done += 1
+                if img is not None and not img.isNull():
+                    renderer.queue_save(img, dest)
+                    self._stream_saved += 1
+                    self._record_icons[rec.key] = dest
+                    norm_guid = normalize_guid(rec.guid)
+                    if norm_guid:
+                        self._icon_by_guid[norm_guid] = dest
+                    self.card_delegate.update_record_pixmap(rec.key, dest, img)
+                    rendered_any = True
 
         if rendered_any:
             self.grid_view.viewport().update()
@@ -1664,7 +1762,7 @@ class AssetBrowserPage(QWidget):
 
     def _apply_filters(self) -> None:
         active_cnt = self.filter_drawer.active_filter_count()
-        self.filter_drawer_btn.setText(f"⚙ 筛选与选项 ({active_cnt})" if active_cnt else "⚙ 筛选与选项")
+        self.filter_drawer_btn.setText(f"筛选与选项 ({active_cnt})" if active_cnt else "筛选与选项")
 
         if self._catalog is None:
             self.model.set_records([])
@@ -1725,6 +1823,17 @@ class AssetBrowserPage(QWidget):
         rec = self.model.record_at(index.row())
         if rec is not None:
             self.detail_sheet.open_asset(self._catalog, rec, push_history=True)
+
+    def hideEvent(self, event) -> None:
+        # Pause main-thread OpenGL FBO readback while user is working on another tab
+        if self._stream_timer.isActive():
+            self._stream_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._stream_running and not self._stream_timer.isActive():
+            self._stream_timer.start()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

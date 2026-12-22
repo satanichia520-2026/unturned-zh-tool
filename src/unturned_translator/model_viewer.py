@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 import ctypes
 import math
 
@@ -18,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from .core.unity_assets import AssetPreviewData
-from .ui_style import get_active_theme, make_button
+from .ui_style import is_dark_mode, make_button
 
 try:
     from PySide6.QtOpenGLWidgets import QOpenGLWidget
@@ -32,21 +33,38 @@ except Exception:  # noqa: BLE001
 
 
 class _PreparedSubMesh:
-    __slots__ = ("v_arr", "n_arr", "uv_arr", "vert_count", "color", "tex_rgba", "tex_size", "tex_id")
+    __slots__ = (
+        "v_bytes",
+        "n_bytes",
+        "uv_bytes",
+        "vert_count",
+        "color",
+        "tex_rgba",
+        "tex_size",
+        "tex_id",
+        "vbo_v",
+        "vbo_n",
+        "vbo_uv",
+    )
 
     def __init__(self, sm) -> None:
-        n_v = len(sm.vertices)
-        self.vert_count = n_v // 3
-        self.v_arr = (ctypes.c_float * n_v)(*sm.vertices)
-        self.n_arr = (ctypes.c_float * len(sm.normals))(*sm.normals)
-        self.uv_arr = (ctypes.c_float * len(sm.uvs))(*sm.uvs)
+        self.vert_count = len(sm.vertices) // 3
+        self.v_bytes = array("f", sm.vertices).tobytes()
+        self.n_bytes = array("f", sm.normals).tobytes()
+        self.uv_bytes = array("f", sm.uvs).tobytes() if sm.uvs else b""
         self.color = sm.color
         self.tex_rgba = sm.texture_rgba
         self.tex_size = sm.texture_size
         self.tex_id: int = 0
+        self.vbo_v: int = 0
+        self.vbo_n: int = 0
+        self.vbo_uv: int = 0
 
 
 class _OpenGLCanvas(QOpenGLWidget):  # type: ignore[misc]
+    _LIGHT0_POS = (ctypes.c_float * 4)(2.5, 4.0, 3.5, 0.0)
+    _LIGHT1_POS = (ctypes.c_float * 4)(-3.0, -1.5, -2.5, 0.0)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMinimumHeight(180)
@@ -62,16 +80,27 @@ class _OpenGLCanvas(QOpenGLWidget):  # type: ignore[misc]
         self._prepared: list[_PreparedSubMesh] = []
         self._textures_dirty = False
         self._gl_ready = False
+        self._auto_rotate = False
 
         self._spin_timer = QTimer(self)
-        self._spin_timer.setInterval(30)
+        self._spin_timer.setInterval(33)
         self._spin_timer.timeout.connect(self._on_spin_tick)
 
     def set_auto_rotate(self, enabled: bool) -> None:
-        if enabled and self._prepared:
+        self._auto_rotate = bool(enabled)
+        if self._auto_rotate and self._prepared and self.isVisible():
             self._spin_timer.start()
         else:
             self._spin_timer.stop()
+
+    def hideEvent(self, event) -> None:
+        self._spin_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._auto_rotate and self._prepared:
+            self._spin_timer.start()
 
     def reset_camera(self) -> None:
         self._yaw = 38.0
@@ -98,13 +127,20 @@ class _OpenGLCanvas(QOpenGLWidget):  # type: ignore[misc]
         if not (HAS_OPENGL and gl is not None and self._gl_ready):
             return
         tex_ids = [m.tex_id for m in self._prepared if m.tex_id]
-        if not tex_ids:
+        vbo_ids = [bid for m in self._prepared for bid in (m.vbo_v, m.vbo_n, m.vbo_uv) if bid]
+        if not tex_ids and not vbo_ids:
             return
         try:
             self.makeCurrent()
-            gl.glDeleteTextures(tex_ids)
+            if tex_ids:
+                gl.glDeleteTextures(tex_ids)
+            if vbo_ids and hasattr(gl, "glDeleteBuffers"):
+                gl.glDeleteBuffers(len(vbo_ids), (ctypes.c_uint * len(vbo_ids))(*vbo_ids))
             for m in self._prepared:
                 m.tex_id = 0
+                m.vbo_v = 0
+                m.vbo_n = 0
+                m.vbo_uv = 0
             self.doneCurrent()
         except Exception:  # noqa: BLE001
             pass
@@ -113,7 +149,33 @@ class _OpenGLCanvas(QOpenGLWidget):  # type: ignore[misc]
         if not self._textures_dirty or not (HAS_OPENGL and gl is not None):
             return
         self._textures_dirty = False
+        can_vbo = bool(hasattr(gl, "glGenBuffers") and hasattr(gl, "glBindBuffer") and hasattr(gl, "glBufferData"))
         for mesh in self._prepared:
+            if can_vbo and mesh.vert_count > 0:
+                try:
+                    buf_v = int(gl.glGenBuffers(1))
+                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, buf_v)
+                    gl.glBufferData(gl.GL_ARRAY_BUFFER, len(mesh.v_bytes), mesh.v_bytes, gl.GL_STATIC_DRAW)
+                    mesh.vbo_v = buf_v
+
+                    buf_n = int(gl.glGenBuffers(1))
+                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, buf_n)
+                    gl.glBufferData(gl.GL_ARRAY_BUFFER, len(mesh.n_bytes), mesh.n_bytes, gl.GL_STATIC_DRAW)
+                    mesh.vbo_n = buf_n
+
+                    if mesh.uv_bytes:
+                        buf_uv = int(gl.glGenBuffers(1))
+                        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, buf_uv)
+                        gl.glBufferData(gl.GL_ARRAY_BUFFER, len(mesh.uv_bytes), mesh.uv_bytes, gl.GL_STATIC_DRAW)
+                        mesh.vbo_uv = buf_uv
+                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
+                except Exception:  # noqa: BLE001
+                    mesh.vbo_v = mesh.vbo_n = mesh.vbo_uv = 0
+                    try:
+                        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
+                    except Exception:  # noqa: BLE001
+                        pass
+
             if not mesh.tex_rgba or mesh.tex_size[0] <= 0 or mesh.tex_size[1] <= 0:
                 continue
             try:
@@ -124,10 +186,11 @@ class _OpenGLCanvas(QOpenGLWidget):  # type: ignore[misc]
                 gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST)
                 gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT)
                 gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_REPEAT)
+                # Strip Smoothness/Mask alpha channel just like offscreen icon renderer
                 gl.glTexImage2D(
                     gl.GL_TEXTURE_2D,
                     0,
-                    gl.GL_RGBA,
+                    gl.GL_RGB,
                     mesh.tex_size[0],
                     mesh.tex_size[1],
                     0,
@@ -181,11 +244,11 @@ class _OpenGLCanvas(QOpenGLWidget):  # type: ignore[misc]
     def paintGL(self) -> None:
         if not (HAS_OPENGL and gl is not None and self._gl_ready):
             return
-        is_dark = get_active_theme().mode == "dark"
+        is_dark = is_dark_mode()
         if is_dark:
-            gl.glClearColor(0.08, 0.12, 0.19, 1.0)
+            gl.glClearColor(0.11, 0.11, 0.13, 1.0)
         else:
-            gl.glClearColor(0.92, 0.94, 0.97, 1.0)
+            gl.glClearColor(0.94, 0.96, 0.98, 1.0)
         gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
 
         if not self._prepared:
@@ -195,8 +258,8 @@ class _OpenGLCanvas(QOpenGLWidget):  # type: ignore[misc]
 
         gl.glMatrixMode(gl.GL_MODELVIEW)
         gl.glLoadIdentity()
-        gl.glLightfv(gl.GL_LIGHT0, gl.GL_POSITION, (ctypes.c_float * 4)(2.5, 4.0, 3.5, 0.0))
-        gl.glLightfv(gl.GL_LIGHT1, gl.GL_POSITION, (ctypes.c_float * 4)(-3.0, -1.5, -2.5, 0.0))
+        gl.glLightfv(gl.GL_LIGHT0, gl.GL_POSITION, self._LIGHT0_POS)
+        gl.glLightfv(gl.GL_LIGHT1, gl.GL_POSITION, self._LIGHT1_POS)
 
         gl.glTranslatef(self._pan_x, self._pan_y, -self._distance)
         gl.glRotatef(self._pitch, 1.0, 0.0, 0.0)
@@ -206,20 +269,31 @@ class _OpenGLCanvas(QOpenGLWidget):  # type: ignore[misc]
         gl.glEnableClientState(gl.GL_NORMAL_ARRAY)
 
         for mesh in self._prepared:
-            r, g, b, a = mesh.color
-            if mesh.tex_id:
+            r, g, b, _a = mesh.color
+            if mesh.tex_id and mesh.uv_bytes:
                 gl.glEnable(gl.GL_TEXTURE_2D)
                 gl.glBindTexture(gl.GL_TEXTURE_2D, mesh.tex_id)
                 gl.glEnableClientState(gl.GL_TEXTURE_COORD_ARRAY)
-                gl.glTexCoordPointer(2, gl.GL_FLOAT, 0, mesh.uv_arr)
-                gl.glColor4f(r, g, b, a)
+                if mesh.vbo_uv:
+                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, mesh.vbo_uv)
+                    gl.glTexCoordPointer(2, gl.GL_FLOAT, 0, ctypes.c_void_p(0))
+                else:
+                    gl.glTexCoordPointer(2, gl.GL_FLOAT, 0, mesh.uv_bytes)
+                gl.glColor4f(r, g, b, 1.0)
             else:
                 gl.glDisable(gl.GL_TEXTURE_2D)
                 gl.glDisableClientState(gl.GL_TEXTURE_COORD_ARRAY)
-                gl.glColor4f(r, g, b, a)
+                gl.glColor4f(r, g, b, 1.0)
 
-            gl.glVertexPointer(3, gl.GL_FLOAT, 0, mesh.v_arr)
-            gl.glNormalPointer(gl.GL_FLOAT, 0, mesh.n_arr)
+            if mesh.vbo_v and mesh.vbo_n:
+                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, mesh.vbo_v)
+                gl.glVertexPointer(3, gl.GL_FLOAT, 0, ctypes.c_void_p(0))
+                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, mesh.vbo_n)
+                gl.glNormalPointer(gl.GL_FLOAT, 0, ctypes.c_void_p(0))
+                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
+            else:
+                gl.glVertexPointer(3, gl.GL_FLOAT, 0, mesh.v_bytes)
+                gl.glNormalPointer(gl.GL_FLOAT, 0, mesh.n_bytes)
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, mesh.vert_count)
 
         gl.glDisableClientState(gl.GL_TEXTURE_COORD_ARRAY)

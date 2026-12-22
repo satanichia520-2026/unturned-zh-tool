@@ -2,30 +2,36 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRect, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPlainTextEdit,
-    QPushButton,
-    QRadioButton,
     QScrollArea,
     QSplitter,
     QStackedWidget,
     QTabWidget,
-    QTableWidget,
     QTableWidgetItem,
-    QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+)
+from qfluentwidgets import (
+    FluentIcon,
+    RadioButton,
+    TableWidget,
+    TogglePushButton,
+    TransparentToolButton,
+    TreeWidget,
 )
 
 from .async_worker import BackgroundTaskRunner
@@ -43,7 +49,7 @@ from .core.unity_assets import resolve_asset_preview
 from .icon_renderer import get_shared_icon_renderer, prepare_icon_render
 from .manual_page import ImagePreview
 from .model_viewer import Model3DPreviewPanel
-from .ui_style import FlowLayout, get_active_theme, make_button, make_card
+from .ui_style import FlowLayout, disable_smooth_scroll, is_dark_mode, make_button, make_card, theme_brush
 
 
 class AssetDetailSheet(QWidget):
@@ -51,6 +57,7 @@ class AssetDetailSheet(QWidget):
 
     open_in_manual_requested = Signal(Path)
     icon_generated = Signal(str, Path)
+    record_localization_updated = Signal(object)
     notify_requested = Signal(str, str)
 
     def __init__(self, parent: QWidget) -> None:
@@ -76,6 +83,12 @@ class AssetDetailSheet(QWidget):
 
         self._asset_runner = BackgroundTaskRunner(self)
         self._asset_req_seq = 0
+        self._tab_dirty: list[bool] = [True, True, True, True]
+        self._pix_cache: OrderedDict[Path, QPixmap] = OrderedDict()
+        self._pending_3d_launch = None
+        self._preview_debounce = QTimer(self)
+        self._preview_debounce.setSingleShot(True)
+        self._preview_debounce.timeout.connect(self._fire_pending_3d_launch)
 
         # Sheet panel that slides vertically inside this full-parent overlay
         self.sheet = QFrame(self)
@@ -98,10 +111,12 @@ class AssetDetailSheet(QWidget):
         # Header row: Back/Forward + Title + Badges + Expand + Close
         header_row = QHBoxLayout()
         header_row.setSpacing(8)
-        self.back_btn = make_button("←", self._go_back, variant="subtle", tooltip="返回上一个查看的资产")
-        self.back_btn.setFixedWidth(34)
-        self.forward_btn = make_button("→", self._go_forward, variant="subtle", tooltip="前进到下一个资产")
-        self.forward_btn.setFixedWidth(34)
+        self.back_btn = TransparentToolButton(FluentIcon.LEFT_ARROW, self)
+        self.back_btn.setToolTip("返回上一个查看的资产")
+        self.back_btn.clicked.connect(self._go_back)
+        self.forward_btn = TransparentToolButton(FluentIcon.RIGHT_ARROW, self)
+        self.forward_btn.setToolTip("前进到下一个资产")
+        self.forward_btn.clicked.connect(self._go_forward)
 
         self.title_label = QLabel("资产详情")
         self.title_label.setObjectName("heroTitle")
@@ -122,7 +137,7 @@ class AssetDetailSheet(QWidget):
         self.origin_badge.setObjectName("statusPill")
 
         self.expand_btn = make_button("展开", self._toggle_expand, variant="subtle", tooltip="切换半屏 / 全屏高度")
-        self.close_btn = make_button("✕ 关闭", self.slide_close, variant="subtle", tooltip="收起详情面板 (Esc)")
+        self.close_btn = make_button("关闭", self.slide_close, variant="subtle", icon=FluentIcon.CLOSE, tooltip="收起详情面板 (Esc)")
 
         header_row.addWidget(self.back_btn)
         header_row.addWidget(self.forward_btn)
@@ -155,8 +170,11 @@ class AssetDetailSheet(QWidget):
         pv_head.setSpacing(6)
         self.preview_title = QLabel("外观预览")
         self.preview_title.setObjectName("sectionTitle")
-        self.btn_3d = make_button("3D 模型", lambda: self._switch_preview("3d"), variant="subtle")
-        self.btn_2d = make_button("2D 图片", lambda: self._switch_preview("2d"), variant="subtle")
+        self.btn_3d = TogglePushButton("3D 模型")
+        self.btn_3d.setChecked(True)
+        self.btn_3d.clicked.connect(lambda: self._switch_preview("3d"))
+        self.btn_2d = TogglePushButton("2D 图片")
+        self.btn_2d.clicked.connect(lambda: self._switch_preview("2d"))
         pv_head.addWidget(self.preview_title, 1)
         pv_head.addWidget(self.btn_3d)
         pv_head.addWidget(self.btn_2d)
@@ -181,8 +199,8 @@ class AssetDetailSheet(QWidget):
         desc_title = QLabel("物品描述")
         desc_title.setObjectName("sectionTitle")
         self._desc_lang_group = QButtonGroup(self)
-        self.desc_zh_radio = QRadioButton("中文")
-        self.desc_en_radio = QRadioButton("英文")
+        self.desc_zh_radio = RadioButton("中文")
+        self.desc_en_radio = RadioButton("英文")
         self._desc_lang_group.addButton(self.desc_zh_radio)
         self._desc_lang_group.addButton(self.desc_en_radio)
         self.desc_zh_radio.setChecked(True)
@@ -205,34 +223,52 @@ class AssetDetailSheet(QWidget):
         desc_layout.addWidget(desc_scroll, 1)
         left_layout.addWidget(desc_card, 2)
 
-        # Quick action buttons
+        # Quick action buttons (2x2 grid avoids FlowLayout vertical clipping at narrow widths)
         act_wrap = QWidget()
-        act_flow = FlowLayout(act_wrap, margin=0, h_spacing=6, v_spacing=6)
-        self.copy_id_btn = make_button("复制 ID", self._copy_id, variant="subtle")
-        self.copy_guid_btn = make_button("复制 GUID", self._copy_guid, variant="subtle")
-        self.open_dir_btn = make_button("打开目录", self._open_folder, variant="subtle")
+        act_grid = QGridLayout(act_wrap)
+        act_grid.setContentsMargins(0, 0, 0, 0)
+        act_grid.setHorizontalSpacing(6)
+        act_grid.setVerticalSpacing(6)
+        self.copy_id_btn = make_button("复制 ID", self._copy_id, variant="subtle", icon=FluentIcon.COPY)
+        self.copy_guid_btn = make_button("复制 GUID", self._copy_guid, variant="subtle", icon=FluentIcon.COPY)
+        self.open_dir_btn = make_button("打开目录", self._open_folder, variant="subtle", icon=FluentIcon.FOLDER)
         self.edit_manual_btn = make_button(
             "在人工汉化中编辑",
             self._open_in_manual,
             variant="primary",
+            icon=FluentIcon.EDIT,
             tooltip="直接跳转到“人工汉化”页编辑此资产的中文译文",
         )
-        for btn in (self.edit_manual_btn, self.copy_id_btn, self.copy_guid_btn, self.open_dir_btn):
-            act_flow.addWidget(btn)
+        act_grid.addWidget(self.edit_manual_btn, 0, 0)
+        act_grid.addWidget(self.open_dir_btn, 0, 1)
+        act_grid.addWidget(self.copy_id_btn, 1, 0)
+        act_grid.addWidget(self.copy_guid_btn, 1, 1)
         left_layout.addWidget(act_wrap)
 
-        # --- Right Pane: 4 Sub-tabs ---
+        # --- Right Pane: 4 Sub-tabs (lazy-populated on tab switch for instant <5ms clicks) ---
         self.detail_tabs = QTabWidget()
 
-        # Tab 1: Structured Attributes
-        self.attr_scroll = QScrollArea()
-        self.attr_scroll.setWidgetResizable(True)
-        self.attr_container = QWidget()
-        self.attr_layout = QVBoxLayout(self.attr_container)
-        self.attr_layout.setContentsMargins(6, 6, 6, 6)
-        self.attr_layout.setSpacing(8)
-        self.attr_scroll.setWidget(self.attr_container)
-        self.detail_tabs.addTab(self.attr_scroll, "详细属性")
+        # Tab 1: Structured Attributes (single reusable TableWidget -> zero widget churn per click)
+        attr_tab = QWidget()
+        attr_tab_layout = QVBoxLayout(attr_tab)
+        attr_tab_layout.setContentsMargins(6, 6, 6, 6)
+        attr_tab_layout.setSpacing(0)
+        self.attr_table = TableWidget()
+        self.attr_table.setColumnCount(2)
+        self.attr_table.setBorderVisible(True)
+        self.attr_table.setBorderRadius(8)
+        disable_smooth_scroll(self.attr_table)
+        self.attr_table.setHorizontalHeaderLabels(("属性", "数值"))
+        self.attr_table.verticalHeader().setVisible(False)
+        self.attr_table.setEditTriggers(TableWidget.EditTrigger.NoEditTriggers)
+        self.attr_table.setSelectionMode(TableWidget.SelectionMode.NoSelection)
+        self.attr_table.setAlternatingRowColors(True)
+        ah = self.attr_table.horizontalHeader()
+        ah.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.attr_table.setColumnWidth(0, 178)
+        ah.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        attr_tab_layout.addWidget(self.attr_table, 1)
+        self.detail_tabs.addTab(attr_tab, "详细属性")
 
         # Tab 2: Recipes & Crafting Tree
         self.recipe_scroll = QScrollArea()
@@ -251,9 +287,9 @@ class AssetDetailSheet(QWidget):
         raw_layout.setSpacing(6)
         raw_bar = QHBoxLayout()
         self._raw_group = QButtonGroup(self)
-        self.raw_asset_radio = QRadioButton("资产 .dat")
-        self.raw_en_radio = QRadioButton("English.dat")
-        self.raw_zh_radio = QRadioButton("Schinese.dat")
+        self.raw_asset_radio = RadioButton("资产 .dat")
+        self.raw_en_radio = RadioButton("English.dat")
+        self.raw_zh_radio = RadioButton("Schinese.dat")
         self.raw_text = QPlainTextEdit()
         self.raw_text.setReadOnly(True)
         for r in (self.raw_asset_radio, self.raw_en_radio, self.raw_zh_radio):
@@ -263,7 +299,7 @@ class AssetDetailSheet(QWidget):
         for r in (self.raw_asset_radio, self.raw_en_radio, self.raw_zh_radio):
             r.toggled.connect(self._render_raw_dat)
         raw_bar.addStretch(1)
-        raw_bar.addWidget(make_button("复制全文", self._copy_raw_dat, variant="subtle"))
+        raw_bar.addWidget(make_button("复制全文", self._copy_raw_dat, variant="subtle", icon=FluentIcon.COPY))
         raw_layout.addLayout(raw_bar)
         raw_layout.addWidget(self.raw_text, 1)
         self.detail_tabs.addTab(raw_tab, "原始 DAT")
@@ -275,20 +311,26 @@ class AssetDetailSheet(QWidget):
         ref_layout.setSpacing(6)
         self.ref_hint = QLabel("显示引用了当前资产的刷新表、NPC 商店与任务（双击条目可直接跳转查看）：")
         self.ref_hint.setObjectName("mutedHint")
-        self.ref_table = QTableWidget(0, 3)
+        self.ref_table = TableWidget()
+        self.ref_table.setColumnCount(3)
+        self.ref_table.setBorderVisible(True)
+        self.ref_table.setBorderRadius(8)
+        disable_smooth_scroll(self.ref_table)
         self.ref_table.setHorizontalHeaderLabels(("来源类型", "引用资产名称", "关联说明"))
         self.ref_table.verticalHeader().setVisible(False)
-        self.ref_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.ref_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.ref_table.setEditTriggers(TableWidget.EditTrigger.NoEditTriggers)
+        self.ref_table.setSelectionBehavior(TableWidget.SelectionBehavior.SelectRows)
         self.ref_table.setAlternatingRowColors(True)
         rh = self.ref_table.horizontalHeader()
-        rh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        rh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.ref_table.setColumnWidth(0, 110)
         rh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         rh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.ref_table.cellDoubleClicked.connect(self._on_ref_double_clicked)
         ref_layout.addWidget(self.ref_hint)
         ref_layout.addWidget(self.ref_table, 1)
         self.detail_tabs.addTab(ref_tab, "关联引用")
+        self.detail_tabs.currentChanged.connect(self._ensure_tab_populated)
 
         self.body_splitter.addWidget(left_pane)
         self.body_splitter.addWidget(self.detail_tabs)
@@ -297,9 +339,9 @@ class AssetDetailSheet(QWidget):
         self.body_splitter.setSizes([340, 620])
         inner_layout.addWidget(self.body_splitter, 1)
 
-        # Slide animation
+        # Slide animation (snappy 150ms; 3D upload deferred until slide finishes to avoid OpenGL DWM stutter)
         self._anim = QPropertyAnimation(self.sheet, b"geometry", self)
-        self._anim.setDuration(220)
+        self._anim.setDuration(150)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.finished.connect(self._on_anim_finished)
 
@@ -334,10 +376,17 @@ class AssetDetailSheet(QWidget):
 
     def refresh_theme(self) -> None:
         self.model_viewer.refresh_theme()
+        self._tab_dirty[0] = True
+        if self._is_open and self._record is not None and self.detail_tabs.currentIndex() == 0:
+            self._ensure_tab_populated(0)
         self.update()
 
     def open_asset(self, catalog: AssetCatalog, record: AssetRecord, *, push_history: bool = True) -> None:
         self._catalog = catalog
+        fresh = catalog.refresh_record_localization(record.key)
+        if fresh is not None and fresh != record:
+            record = fresh
+            self.record_localization_updated.emit(fresh)
         if push_history:
             if self._history_index < len(self._history) - 1:
                 self._history = self._history[: self._history_index + 1]
@@ -346,6 +395,41 @@ class AssetDetailSheet(QWidget):
             self._history_index = len(self._history) - 1
         self._show_record(record)
         self.slide_open()
+
+    def refresh_active_localization(self, updated_records: list[AssetRecord] | None = None) -> None:
+        """Sync title, description, recipes, and raw DAT immediately when Schinese/English changes on disk."""
+        if self._catalog is None or self._record is None:
+            return
+        cur_key = self._record.key
+        fresh: AssetRecord | None = None
+        if updated_records is not None:
+            for r in updated_records:
+                if r.key == cur_key:
+                    fresh = r
+                    break
+            if fresh is None:
+                # Even if another item was edited, its display name in recipes/references may have changed
+                self._tab_dirty[1] = True
+                self._tab_dirty[3] = True
+                if self._is_open:
+                    self._ensure_tab_populated(self.detail_tabs.currentIndex())
+                return
+        else:
+            prev = self._record
+            fresh = self._catalog.refresh_record_localization(cur_key)
+            if fresh is None or fresh == prev:
+                self._tab_dirty[2] = True
+                if self._is_open and self.detail_tabs.currentIndex() == 2:
+                    self._render_raw_dat()
+                return
+            self.record_localization_updated.emit(fresh)
+
+        self._record = fresh
+        self._refresh_header_and_description(fresh)
+        self._update_tab_badges(fresh)
+        self._tab_dirty = [True, True, True, True]
+        if self._is_open:
+            self._ensure_tab_populated(self.detail_tabs.currentIndex())
 
     def sync_geometry_to_parent(self) -> None:
         parent = self.parentWidget()
@@ -389,6 +473,9 @@ class AssetDetailSheet(QWidget):
     def slide_close(self) -> None:
         if not self._is_open:
             return
+        self._preview_debounce.stop()
+        self._pending_3d_launch = None
+        self._asset_req_seq += 1
         self._closing = True
         self._anim.stop()
         self._anim.setStartValue(self.sheet.geometry())
@@ -401,6 +488,8 @@ class AssetDetailSheet(QWidget):
             self._is_open = False
             self.hide()
             self.model_viewer.show_message("未加载 3D 资产")
+        elif self._pending_3d_launch is not None and not self._preview_debounce.isActive():
+            self._fire_pending_3d_launch()
 
     def _toggle_expand(self) -> None:
         self._expanded = not self._expanded
@@ -412,7 +501,7 @@ class AssetDetailSheet(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        alpha = 140 if get_active_theme().mode == "dark" else 95
+        alpha = 140 if is_dark_mode() else 95
         painter.fillRect(self.rect(), QColor(10, 15, 28, alpha))
 
     def mousePressEvent(self, event) -> None:
@@ -423,6 +512,8 @@ class AssetDetailSheet(QWidget):
         super().mousePressEvent(event)
 
     def stop_workers(self) -> None:
+        self._preview_debounce.stop()
+        self._pending_3d_launch = None
         self._asset_runner.stop_and_wait(2000)
 
     # --- History navigation ---
@@ -434,16 +525,24 @@ class AssetDetailSheet(QWidget):
         if self._catalog is None or self._history_index <= 0:
             return
         self._history_index -= 1
-        rec = self._catalog.by_key.get(self._history[self._history_index])
+        key = self._history[self._history_index]
+        prev = self._catalog.by_key.get(key)
+        rec = self._catalog.refresh_record_localization(key)
         if rec is not None:
+            if prev is not None and rec != prev:
+                self.record_localization_updated.emit(rec)
             self._show_record(rec)
 
     def _go_forward(self) -> None:
         if self._catalog is None or self._history_index >= len(self._history) - 1:
             return
         self._history_index += 1
-        rec = self._catalog.by_key.get(self._history[self._history_index])
+        key = self._history[self._history_index]
+        prev = self._catalog.by_key.get(key)
+        rec = self._catalog.refresh_record_localization(key)
         if rec is not None:
+            if prev is not None and rec != prev:
+                self.record_localization_updated.emit(rec)
             self._show_record(rec)
 
     def _jump_to_key(self, asset_key: str) -> None:
@@ -465,11 +564,7 @@ class AssetDetailSheet(QWidget):
                 "warning",
             )
 
-    # --- Record rendering ---
-    def _show_record(self, rec: AssetRecord) -> None:
-        self._record = rec
-        self._update_nav_buttons()
-
+    def _refresh_header_and_description(self, rec: AssetRecord) -> None:
         self.rarity_bar.setStyleSheet(f"background: {rec.rarity_color}; border-top-left-radius: 9px; border-top-right-radius: 9px;")
         self.title_label.setText(rec.display_name)
         sub_parts: list[str] = []
@@ -503,12 +598,57 @@ class AssetDetailSheet(QWidget):
         self.desc_en_radio.blockSignals(False)
         self._render_description()
 
+    def _update_tab_badges(self, rec: AssetRecord) -> None:
+        catalog = self._catalog
+        if catalog is None:
+            self.detail_tabs.setTabText(1, "合成与配方树")
+            self.detail_tabs.setTabText(3, "关联引用")
+            return
+        ext_cnt = sum(1 for owner, _bp in catalog.craft_producers.get(rec.key, []) if owner.key != rec.key)
+        bp_count = len(rec.blueprints) + ext_cnt
+        used_cnt = len(catalog.used_in_blueprints.get(rec.key, []))
+        if bp_count and used_cnt:
+            self.detail_tabs.setTabText(1, f"合成与配方树 ({bp_count}配方/{used_cnt}用途)")
+        elif bp_count:
+            self.detail_tabs.setTabText(1, f"合成与配方树 ({bp_count})")
+        elif used_cnt:
+            self.detail_tabs.setTabText(1, f"合成与配方树 ({used_cnt}用途)")
+        else:
+            self.detail_tabs.setTabText(1, "合成与配方树")
+        refs_cnt = len(catalog.references_to.get(rec.key, []))
+        self.detail_tabs.setTabText(3, f"关联引用 ({refs_cnt})" if refs_cnt else "关联引用")
+
+    def _ensure_tab_populated(self, index: int) -> None:
+        rec = self._record
+        if rec is None or not (0 <= index < len(self._tab_dirty)):
+            return
+        if not self._tab_dirty[index]:
+            return
+        self._tab_dirty[index] = False
+        if index == 0:
+            self._populate_attributes(rec)
+        elif index == 1:
+            self._populate_recipes(rec)
+        elif index == 2:
+            self._render_raw_dat()
+        elif index == 3:
+            self._populate_references(rec)
+
+    # --- Record rendering ---
+    def _show_record(self, rec: AssetRecord) -> None:
+        self._record = rec
+        self._update_nav_buttons()
+        self._refresh_header_and_description(rec)
+        self._update_tab_badges(rec)
+
+        # Update raw DAT radio availability cheaply so toggling works immediately even before tab 2 is focused
+        self.raw_en_radio.setEnabled(rec.english_dat is not None and rec.english_dat.is_file())
+        self.raw_zh_radio.setEnabled(rec.schinese_dat is not None and rec.schinese_dat.is_file())
+
         self._apply_preview_visibility()
         self._load_preview_for(rec)
-        self._populate_attributes(rec)
-        self._populate_recipes(rec)
-        self._render_raw_dat()
-        self._populate_references(rec)
+        self._tab_dirty = [True, True, True, True]
+        self._ensure_tab_populated(self.detail_tabs.currentIndex())
 
     def _apply_preview_visibility(self) -> None:
         en_3d = self._preview_3d_enabled
@@ -535,11 +675,8 @@ class AssetDetailSheet(QWidget):
 
     def _update_preview_btns(self) -> None:
         is_3d = self.preview_stack.currentIndex() == 0
-        self.btn_3d.setProperty("variant", "primary" if is_3d else "subtle")
-        self.btn_2d.setProperty("variant", "primary" if not is_3d else "subtle")
-        for btn in (self.btn_3d, self.btn_2d):
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+        self.btn_3d.setChecked(is_3d)
+        self.btn_2d.setChecked(not is_3d)
 
     def _resolve_attachment_from_catalog(self, slot: str, ref: str) -> Path | None:
         cat = self._catalog
@@ -549,6 +686,24 @@ class AssetDetailSheet(QWidget):
         if rec is not None and rec.folder.is_dir():
             return rec.folder
         return None
+
+    def _fire_pending_3d_launch(self) -> None:
+        fn = self._pending_3d_launch
+        self._pending_3d_launch = None
+        if fn is not None and self._is_open and not self._closing:
+            fn()
+
+    def _get_cached_pixmap(self, path: Path) -> QPixmap:
+        cached = self._pix_cache.get(path)
+        if cached is not None:
+            self._pix_cache.move_to_end(path)
+            return cached
+        pix = QPixmap(str(path))
+        if not pix.isNull():
+            self._pix_cache[path] = pix
+            while len(self._pix_cache) > 64:
+                self._pix_cache.popitem(last=False)
+        return pix
 
     def _load_preview_for(self, rec: AssetRecord) -> None:
         category = detect_icon_category(
@@ -579,13 +734,15 @@ class AssetDetailSheet(QWidget):
             elif rec.asset_id is not None:
                 icon_path = self._icon_lookup.get(rec.asset_id)
             if icon_path and icon_path.is_file():
-                pix = QPixmap(str(icon_path))
+                pix = self._get_cached_pixmap(icon_path)
                 if not pix.isNull():
                     self.image_preview.set_source_pixmap(pix)
                     self.image_preview.setToolTip(str(icon_path))
                     found_2d = True
 
-        # 3D Asset async (and auto-render 2D icon if missing)
+        # 3D Asset async (debounced so rapid clicking across assets never queues wasted extractions/GL uploads)
+        self._preview_debounce.stop()
+        self._pending_3d_launch = None
         self._asset_req_seq += 1
         req_id = self._asset_req_seq
         need_render_2d = self._preview_icons_enabled and not found_2d and self._icons_root is not None
@@ -603,7 +760,7 @@ class AssetDetailSheet(QWidget):
             self.model_viewer.show_message("已在设置中关闭 3D 模型预览")
 
         def _launch() -> None:
-            if req_id != self._asset_req_seq:
+            if req_id != self._asset_req_seq or not self._is_open or self._closing:
                 return
 
             def _work(_cb, _cancel):
@@ -630,6 +787,7 @@ class AssetDetailSheet(QWidget):
                     if img is not None and not img.isNull():
                         pix = QPixmap.fromImage(img)
                         if not pix.isNull():
+                            self._pix_cache[dest] = pix
                             self.image_preview.set_source_pixmap(pix)
                             self.image_preview.setToolTip(f"{dest}（离线自动生成）")
                         norm_guid = normalize_guid(rec.guid)
@@ -638,7 +796,6 @@ class AssetDetailSheet(QWidget):
                         if rec.asset_id is not None and rec.asset_id > 0:
                             self._icon_by_cat[(category, rec.asset_id)] = dest
                         self.icon_generated.emit(rec.key, dest)
-                        self.icon_generated.emit(rec.key, saved)
 
             def _fail(msg: str) -> None:
                 if req_id != self._asset_req_seq:
@@ -647,9 +804,11 @@ class AssetDetailSheet(QWidget):
                     self.model_viewer.show_message(f"3D 资产加载失败：{msg}")
 
             if not self._asset_runner.start(_work, on_finished=_done, on_failed=_fail):
-                QTimer.singleShot(120, _launch)
+                QTimer.singleShot(100, _launch)
 
-        _launch()
+        self._pending_3d_launch = _launch
+        delay_ms = 165 if not (self._is_open and self.isVisible()) else 120
+        self._preview_debounce.start(delay_ms)
 
     def _render_description(self) -> None:
         if self._record is None:
@@ -672,50 +831,46 @@ class AssetDetailSheet(QWidget):
                 widget.deleteLater()
 
     def _populate_attributes(self, rec: AssetRecord) -> None:
-        self._clear_layout(self.attr_layout)
-        groups = structured_attributes(rec)
-        if not groups:
-            self.attr_layout.addWidget(QLabel("无可用属性字段。"))
-            self.attr_layout.addStretch(1)
-            return
+        tbl = self.attr_table
+        tbl.setUpdatesEnabled(False)
+        try:
+            tbl.clearSpans()
+            tbl.setRowCount(0)
+            groups = structured_attributes(rec)
+            if not groups:
+                tbl.setRowCount(1)
+                tbl.setSpan(0, 0, 1, 2)
+                tbl.setItem(0, 0, QTableWidgetItem("无可用属性字段。"))
+                return
 
-        for group_title, rows in groups:
-            card = make_card()
-            vbox = QVBoxLayout(card)
-            vbox.setContentsMargins(12, 10, 12, 10)
-            vbox.setSpacing(6)
-            lbl = QLabel(group_title)
-            lbl.setObjectName("sectionTitle")
-            vbox.addWidget(lbl)
-
-            tbl = QTableWidget(len(rows), 2)
-            tbl.setHorizontalHeaderLabels(("属性", "数值"))
-            tbl.verticalHeader().setVisible(False)
-            tbl.horizontalHeader().setVisible(False)
-            tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-            tbl.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-            tbl.setAlternatingRowColors(True)
-            tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-            tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-
-            for r_idx, (k_label, val_str, linked_id) in enumerate(rows):
-                tbl.setItem(r_idx, 0, QTableWidgetItem(k_label))
-                if linked_id is not None and self._catalog is not None:
-                    linked_text = self._catalog.item_label(linked_id)
-                    btn = make_button(
-                        f"{linked_text}  ↗",
-                        lambda _c=False, iid=linked_id: self._jump_to_item_ref(iid),
-                        variant="subtle",
-                    )
-                    tbl.setCellWidget(r_idx, 1, btn)
-                else:
-                    tbl.setItem(r_idx, 1, QTableWidgetItem(val_str))
-            tbl.resizeRowsToContents()
-            total_h = sum(tbl.rowHeight(i) for i in range(len(rows))) + 10
-            tbl.setFixedHeight(min(360, max(36, total_h)))
-            vbox.addWidget(tbl)
-            self.attr_layout.addWidget(card)
-        self.attr_layout.addStretch(1)
+            total_rows = sum(1 + len(rows) for _, rows in groups)
+            tbl.setRowCount(total_rows)
+            hdr_font = QFont(tbl.font())
+            hdr_font.setBold(True)
+            hdr_brush = theme_brush("muted")
+            row_idx = 0
+            for group_title, rows in groups:
+                hdr_item = QTableWidgetItem(group_title)
+                hdr_item.setFont(hdr_font)
+                hdr_item.setBackground(hdr_brush)
+                tbl.setItem(row_idx, 0, hdr_item)
+                tbl.setSpan(row_idx, 0, 1, 2)
+                row_idx += 1
+                for k_label, val_str, linked_id in rows:
+                    tbl.setItem(row_idx, 0, QTableWidgetItem(k_label))
+                    if linked_id is not None and self._catalog is not None:
+                        linked_text = self._catalog.item_label(linked_id)
+                        btn = make_button(
+                            f"{linked_text}  ↗",
+                            lambda _c=False, iid=linked_id: self._jump_to_item_ref(iid),
+                            variant="subtle",
+                        )
+                        tbl.setCellWidget(row_idx, 1, btn)
+                    else:
+                        tbl.setItem(row_idx, 1, QTableWidgetItem(val_str))
+                    row_idx += 1
+        finally:
+            tbl.setUpdatesEnabled(True)
 
     def _populate_recipes(self, rec: AssetRecord) -> None:
         self._clear_layout(self.recipe_layout)
@@ -766,7 +921,10 @@ class AssetDetailSheet(QWidget):
             tv.setContentsMargins(10, 8, 10, 8)
             tv.setSpacing(6)
 
-            tree_widget = QTreeWidget()
+            tree_widget = TreeWidget()
+            tree_widget.setBorderVisible(True)
+            tree_widget.setBorderRadius(6)
+            disable_smooth_scroll(tree_widget)
             tree_widget.setHeaderLabels(("物品 / 材料层级", "数量", "配方备注"))
             tree_widget.setAlternatingRowColors(True)
             tree_widget.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -828,29 +986,45 @@ class AssetDetailSheet(QWidget):
             uv.setSpacing(6)
             wrap = QWidget()
             flow = FlowLayout(wrap, margin=0, h_spacing=6, v_spacing=6)
-            for target_rec, bp in used_in[:60]:
-                is_tool = (
-                    (rec.asset_id is not None and bp.tool_id == rec.asset_id)
-                    or (rec.guid and bp.tool_guid == rec.guid)
-                    or any(
-                        (rec.asset_id is not None and et.item_id == rec.asset_id)
-                        or (rec.guid and et.item_guid == rec.guid)
-                        for et in bp.extra_tools
+
+            def _add_usage_chips(items: list) -> None:
+                for target_rec, bp in items:
+                    is_tool = (
+                        (rec.asset_id is not None and bp.tool_id == rec.asset_id)
+                        or (rec.guid and bp.tool_guid == rec.guid)
+                        or any(
+                            (rec.asset_id is not None and et.item_id == rec.asset_id)
+                            or (rec.guid and et.item_guid == rec.guid)
+                            for et in bp.extra_tools
+                        )
                     )
-                )
-                role_tag = "工具" if is_tool else "材料"
-                kind_tag = "修理" if bp.is_repair else ("拆解" if bp.is_salvage else "合成")
-                btn = make_button(
-                    f"{target_rec.display_name} ({kind_tag}·{role_tag}) ↗",
-                    lambda _c=False, k=target_rec.key: self._jump_to_key(k),
+                    role_tag = "工具" if is_tool else "材料"
+                    kind_tag = "修理" if bp.is_repair else ("拆解" if bp.is_salvage else "合成")
+                    btn = make_button(
+                        f"{target_rec.display_name} ({kind_tag}·{role_tag}) ↗",
+                        lambda _c=False, k=target_rec.key: self._jump_to_key(k),
+                        variant="subtle",
+                    )
+                    flow.addWidget(btn)
+
+            initial_limit = 24
+            _add_usage_chips(used_in[:initial_limit])
+            uv.addWidget(wrap)
+            if len(used_in) > initial_limit:
+                remain = used_in[initial_limit:120]
+                more_btn = make_button(
+                    f"展开其余 {len(remain)} 项" + (f"（共 {len(used_in)} 项）" if len(used_in) > 120 else ""),
+                    lambda: None,
                     variant="subtle",
                 )
-                flow.addWidget(btn)
-            uv.addWidget(wrap)
-            if len(used_in) > 60:
-                more = QLabel(f"… 仅展示前 60 项（共 {len(used_in)} 项）")
-                more.setObjectName("mutedHint")
-                uv.addWidget(more)
+
+                def _expand_more() -> None:
+                    _add_usage_chips(remain)
+                    more_btn.setHidden(True)
+                    wrap.updateGeometry()
+
+                more_btn.clicked.connect(_expand_more)
+                uv.addWidget(more_btn, 0, Qt.AlignmentFlag.AlignLeft)
             self.recipe_layout.addWidget(use_card)
         else:
             no_use = QLabel("未在当前索引库中找到将此资产作为材料或工具的配方。")
@@ -954,6 +1128,7 @@ class AssetDetailSheet(QWidget):
             self._jump_to_item_ref(iid, iguid)
 
     def _render_raw_dat(self) -> None:
+        self._tab_dirty[2] = False
         rec = self._record
         if rec is None:
             self.raw_text.setPlainText("")
@@ -979,15 +1154,20 @@ class AssetDetailSheet(QWidget):
     def _populate_references(self, rec: AssetRecord) -> None:
         refs = self._catalog.references_to.get(rec.key, []) if self._catalog else []
         self.detail_tabs.setTabText(3, f"关联引用 ({len(refs)})" if refs else "关联引用")
-        self.ref_table.setRowCount(len(refs))
-        for row, ref in enumerate(refs):
-            c0 = QTableWidgetItem(ref.source_type)
-            c0.setData(Qt.ItemDataRole.UserRole, ref.source_key)
-            c1 = QTableWidgetItem(ref.source_name)
-            c2 = QTableWidgetItem(ref.detail)
-            self.ref_table.setItem(row, 0, c0)
-            self.ref_table.setItem(row, 1, c1)
-            self.ref_table.setItem(row, 2, c2)
+        self.ref_table.setUpdatesEnabled(False)
+        try:
+            self.ref_table.setRowCount(0)
+            self.ref_table.setRowCount(len(refs))
+            for row, ref in enumerate(refs):
+                c0 = QTableWidgetItem(ref.source_type)
+                c0.setData(Qt.ItemDataRole.UserRole, ref.source_key)
+                c1 = QTableWidgetItem(ref.source_name)
+                c2 = QTableWidgetItem(ref.detail)
+                self.ref_table.setItem(row, 0, c0)
+                self.ref_table.setItem(row, 1, c1)
+                self.ref_table.setItem(row, 2, c2)
+        finally:
+            self.ref_table.setUpdatesEnabled(True)
 
     def _on_ref_double_clicked(self, row: int, _col: int) -> None:
         item = self.ref_table.item(row, 0)

@@ -48,17 +48,29 @@ def read_dat(path: Path) -> DatDocument:
     duplicates: list[str] = []
     seen: set[str] = set()
     for line_number, line in enumerate(content.splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//"):
+        lstripped = line.lstrip(" \t")
+        if not lstripped or lstripped.startswith("//"):
             continue
-        match = _ENTRY.fullmatch(line)
-        if match is None:
-            raise ValueError(f"无法识别的定位行：{path}:{line_number}")
-        key = _unescape(match.group(1)) if match.group(1) is not None else match.group(2)
-        value = match.group(3) or ""
-        quoted = _QUOTED_VALUE.fullmatch(value)
-        if quoted is not None:
-            value = _unescape(quoted.group(1))
+        if lstripped[0] != '"':
+            sp = lstripped.find(" ")
+            tb = lstripped.find("\t")
+            if sp == -1 and tb == -1:
+                key = lstripped.rstrip()
+                value = ""
+            else:
+                sep = sp if (tb == -1 or (sp != -1 and sp < tb)) else tb
+                key = lstripped[:sep]
+                value = lstripped[sep:].lstrip(" \t")
+        else:
+            match = _ENTRY.fullmatch(line)
+            if match is None:
+                raise ValueError(f"无法识别的定位行：{path}:{line_number}")
+            key = _unescape(match.group(1)) if match.group(1) is not None else match.group(2)
+            value = match.group(3) or ""
+        if value and value[0] == '"':
+            quoted = _QUOTED_VALUE.fullmatch(value)
+            if quoted is not None:
+                value = _unescape(quoted.group(1))
         folded = key.casefold()
         if folded in seen:
             duplicates.append(key)

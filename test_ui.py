@@ -349,15 +349,15 @@ class WorkflowUiTests(unittest.TestCase):
 
             # Settings page: switch to dark mode + emerald accent + 14px font -> persists & updates active theme
             sp: SettingsPage = win.settings_page
-            sp.dark_radio.setChecked(True)
-            sp.set_accent_color("#059669")
+            sp.set_theme_mode("dark")
+            sp.set_accent_color("#10893e")
             sp.font_size_combo.setCurrentIndex(sp.font_size_combo.findData(14))
-            self.assertEqual(get_active_theme(), ThemeConfig(mode="dark", accent="#059669", font_size=14))
-            self.assertEqual(load_theme_config(settings), ThemeConfig(mode="dark", accent="#059669", font_size=14))
+            self.assertEqual(get_active_theme(), ThemeConfig(mode="dark", accent="#10893e", font_size=14))
+            self.assertEqual(load_theme_config(settings), ThemeConfig(mode="dark", accent="#10893e", font_size=14))
 
-            # Reset appearance back to clean light default
+            # Reset appearance back to clean Win11 default (follow system + Win11 blue #0078d4)
             sp.reset_appearance()
-            self.assertEqual(get_active_theme(), ThemeConfig(mode="light", accent="#2563eb", font_size=13))
+            self.assertEqual(get_active_theme(), ThemeConfig(mode="auto", accent="#0078d4", font_size=13))
 
             # Preview settings multi-select toggles (both -> 3D only -> 2D only -> none)
             sp.preview_3d_check.setChecked(True)
@@ -489,6 +489,17 @@ class WorkflowUiTests(unittest.TestCase):
             self.assertIs(win.tabs.currentWidget(), win.manual_page)
             self.assertEqual(win.manual_page._active_source, mod / "Items" / "Guns" / "Blaster" / "English.dat")
 
+            # Edit description in ManualPage and save -> AssetBrowser & DetailSheet stay 100% synced in real time!
+            win.manual_page.entries.setCurrentCell(1, 0)
+            win.manual_page.translation_text.setPlainText("<color=rare>升级版激光</color>步枪。")
+            self.assertTrue(win.manual_page.save_current())
+            self.assertEqual(ab.model.record_at(0).chinese_desc, "<color=rare>升级版激光</color>步枪。")
+            ab._on_item_clicked(ab.model.index(0, 0))
+            self.assertIn("升级版激光", ab.detail_sheet.desc_label.text())
+            ab.detail_sheet.raw_zh_radio.setChecked(True)
+            self.assertIn("升级版激光", ab.detail_sheet.raw_text.toPlainText())
+            ab.detail_sheet.slide_close()
+
             # Multi-root selection shows chip bar & scans multiple mods together
             mod2 = root / "SecondMod" / "Bundles"
             (mod2 / "Items" / "Supplies" / "Core").mkdir(parents=True)
@@ -500,6 +511,62 @@ class WorkflowUiTests(unittest.TestCase):
             ab.scan()
             self.assertTrue(ab.wait_for_scan())
             self.assertEqual(ab.model.rowCount(), 3)
+
+            win.close()
+
+    def test_update_checker_startup_popup_and_settings_dialog(self):
+        from unturned_translator.core.updater import UpdateInfo
+        from unturned_translator.update_ui import UpdateDetailDialog
+
+        fake_update = UpdateInfo(
+            current_version="1.6.0",
+            latest_version="9.9.9",
+            tag_name="v9.9.9",
+            release_name="未转变者汉化 v9.9.9",
+            published_at="2026-12-22",
+            release_notes="### 新增功能\n- 测试更新说明",
+            html_url="https://github.com/satanichia520-2026/unturned-zh-tool/releases/tag/v9.9.9",
+            download_url="https://github.com/satanichia520-2026/unturned-zh-tool/releases/download/v9.9.9/unturned-zh-tool-v9.9.9.exe",
+            has_update=True,
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = QSettings(str(root / "upd.ini"), QSettings.Format.IniFormat)
+            settings.setValue("paths/auto_detected_once", True)
+
+            win = MainWindow(settings=settings)
+            win.show()
+            self.app.processEvents()
+
+            # Startup silent check -> shows bottom-right UpdateNoticePopup
+            with patch("unturned_translator.app.check_latest_release", return_value=fake_update):
+                win.check_updates_on_startup()
+                self.assertTrue(win._startup_update_runner.wait_until_idle(5000))
+            self.assertTrue(win.update_popup.isVisible())
+            self.assertIn("v9.9.9", win.update_popup.title_label.text())
+
+            # Ignore version hides popup & prevents repeat startup popup
+            win.update_popup._on_ignore()
+            self.assertFalse(win.update_popup.isVisible())
+            self.assertEqual(settings.value("updates/ignored_version"), "9.9.9")
+
+            # Manual check in Settings opens UpdateDetailDialog with release notes & download button
+            shown_dialogs: list[str] = []
+
+            def _fake_exec(dlg: UpdateDetailDialog) -> int:
+                shown_dialogs.append(dlg.windowTitle() + "|" + dlg.notes_browser.toPlainText())
+                return 0
+
+            with (
+                patch("unturned_translator.settings_page.check_latest_release", return_value=fake_update),
+                patch.object(UpdateDetailDialog, "exec", _fake_exec),
+            ):
+                win.settings_page.check_for_updates()
+                self.assertTrue(win.settings_page.wait_for_update_check(5000))
+            self.assertEqual(len(shown_dialogs), 1)
+            self.assertIn("v9.9.9", shown_dialogs[0])
+            self.assertIn("测试更新说明", shown_dialogs[0])
 
             win.close()
 

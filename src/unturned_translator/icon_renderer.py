@@ -315,13 +315,17 @@ class _AsyncPngSaver:
 
 
 class OffscreenIconRenderer:
-    """Reusable GUI-thread offscreen OpenGL renderer with FBO cache & opaque-alpha fix."""
+    """Reusable GUI-thread offscreen OpenGL renderer with FBO cache, GPU texture cache & batch context reuse."""
 
     def __init__(self) -> None:
         self._ctx: QOpenGLContext | None = None
         self._surface: QOffscreenSurface | None = None
         self._fbo_cache: OrderedDict[tuple[int, int], QOpenGLFramebufferObject] = OrderedDict()
         self._max_fbos = 10
+        # GPU texture LRU cache: id(rgba_bytes) -> (gl_tex_id, strong_ref_to_bytes)
+        self._tex_cache: OrderedDict[int, tuple[int, bytes]] = OrderedDict()
+        self._max_gpu_textures = 96
+        self._state_initialized = False
         self._failed = False
         self._saver = _AsyncPngSaver()
 
@@ -384,34 +388,102 @@ class OffscreenIconRenderer:
             _old_key, _old_fbo = self._fbo_cache.popitem(last=False)
         return fbo
 
-    def render_prepared(self, prepared: PreparedIconRender) -> QImage | None:
-        """Render a pre-packed PreparedIconRender on the GUI thread (~1-3 ms)."""
-        if prepared.kind == "texture" and prepared.image_rgba and prepared.width > 0 and prepared.height > 0:
-            return QImage(
-                prepared.image_rgba,
-                prepared.width,
-                prepared.height,
-                prepared.width * 4,
-                QImage.Format.Format_RGBA8888,
-            ).copy()
+    def _init_static_gl_state(self) -> None:
+        assert gl is not None
+        gl.glClearColor(0.0, 0.0, 0.0, 0.0)
+        gl.glDisable(gl.GL_BLEND)
+        gl.glEnable(gl.GL_DEPTH_TEST)
+        gl.glDepthFunc(gl.GL_LEQUAL)
+        gl.glEnable(gl.GL_NORMALIZE)
+        gl.glEnable(gl.GL_LIGHTING)
+        gl.glEnable(gl.GL_LIGHT0)
+        gl.glEnable(gl.GL_LIGHT1)
+        gl.glEnable(gl.GL_COLOR_MATERIAL)
+        gl.glColorMaterial(gl.GL_FRONT_AND_BACK, gl.GL_AMBIENT_AND_DIFFUSE)
+        gl.glLightModeli(gl.GL_LIGHT_MODEL_TWO_SIDE, gl.GL_TRUE)
+        gl.glLightModelfv(gl.GL_LIGHT_MODEL_AMBIENT, (ctypes.c_float * 4)(0.42, 0.42, 0.44, 1.0))
+        gl.glLightfv(gl.GL_LIGHT0, gl.GL_AMBIENT, (ctypes.c_float * 4)(0.0, 0.0, 0.0, 1.0))
+        gl.glLightfv(gl.GL_LIGHT0, gl.GL_DIFFUSE, (ctypes.c_float * 4)(0.64, 0.64, 0.62, 1.0))
+        gl.glLightfv(gl.GL_LIGHT0, gl.GL_SPECULAR, (ctypes.c_float * 4)(0.05, 0.05, 0.05, 1.0))
+        gl.glLightfv(gl.GL_LIGHT1, gl.GL_AMBIENT, (ctypes.c_float * 4)(0.0, 0.0, 0.0, 1.0))
+        gl.glLightfv(gl.GL_LIGHT1, gl.GL_DIFFUSE, (ctypes.c_float * 4)(0.22, 0.24, 0.28, 1.0))
+        gl.glLightfv(gl.GL_LIGHT1, gl.GL_SPECULAR, (ctypes.c_float * 4)(0.0, 0.0, 0.0, 1.0))
+        gl.glShadeModel(gl.GL_SMOOTH)
+        self._state_initialized = True
 
-        if prepared.kind != "mesh" or not prepared.submeshes:
-            return None
+    def _get_or_upload_texture(self, rgba: bytes, size: tuple[int, int]) -> int:
+        assert gl is not None
+        key = id(rgba)
+        hit = self._tex_cache.get(key)
+        if hit is not None and hit[1] is rgba:
+            self._tex_cache.move_to_end(key)
+            return hit[0]
 
-        if not self._ensure_context():
-            return None
+        tex_id = int(gl.glGenTextures(1))
+        gl.glBindTexture(gl.GL_TEXTURE_2D, tex_id)
+        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1)
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR)
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST)
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT)
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_REPEAT)
+        # CRITICAL: internalFormat=GL_RGB strips Unity's Smoothness/Paintable-Mask alpha channel
+        # so opaque vehicle bodies never write alpha=0 into the transparent PNG framebuffer!
+        gl.glTexImage2D(
+            gl.GL_TEXTURE_2D,
+            0,
+            gl.GL_RGB,
+            size[0],
+            size[1],
+            0,
+            gl.GL_RGBA,
+            gl.GL_UNSIGNED_BYTE,
+            rgba,
+        )
+        self._tex_cache[key] = (tex_id, rgba)
+        self._tex_cache.move_to_end(key)
+        while len(self._tex_cache) > self._max_gpu_textures:
+            _old_k, (old_tid, _old_ref) = self._tex_cache.popitem(last=False)
+            try:
+                gl.glDeleteTextures([old_tid])
+            except Exception:  # noqa: BLE001
+                pass
+        return tex_id
+
+    def render_prepared_batch(self, items: list[PreparedIconRender]) -> list[QImage | None]:
+        """Render a batch of PreparedIconRenders under ONE makeCurrent() context switch."""
+        if not items:
+            return []
+        results: list[QImage | None] = [None] * len(items)
+        mesh_indices: list[int] = []
+        for idx, prepared in enumerate(items):
+            if prepared.kind == "texture" and prepared.image_rgba and prepared.width > 0 and prepared.height > 0:
+                results[idx] = QImage(
+                    prepared.image_rgba,
+                    prepared.width,
+                    prepared.height,
+                    prepared.width * 4,
+                    QImage.Format.Format_RGBA8888,
+                ).copy()
+            elif prepared.kind == "mesh" and prepared.submeshes:
+                mesh_indices.append(idx)
+
+        if not mesh_indices or not self._ensure_context():
+            return results
         assert self._ctx is not None and self._surface is not None and gl is not None
 
         prev_ctx = QOpenGLContext.currentContext()
         prev_surface = prev_ctx.surface() if prev_ctx is not None else None
-
         if not self._ctx.makeCurrent(self._surface):
-            return None
-
+            return results
         try:
-            return self._draw_prepared_fbo(prepared)
-        except Exception:  # noqa: BLE001
-            return None
+            if not self._state_initialized:
+                self._init_static_gl_state()
+            for idx in mesh_indices:
+                try:
+                    results[idx] = self._draw_prepared_fbo(items[idx])
+                except Exception:  # noqa: BLE001
+                    results[idx] = None
+            return results
         finally:
             self._ctx.doneCurrent()
             if prev_ctx is not None and prev_surface is not None:
@@ -420,6 +492,11 @@ class OffscreenIconRenderer:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def render_prepared(self, prepared: PreparedIconRender) -> QImage | None:
+        """Render a pre-packed PreparedIconRender on the GUI thread (~1-2 ms)."""
+        res = self.render_prepared_batch([prepared])
+        return res[0] if res else None
+
     def _draw_prepared_fbo(self, prepared: PreparedIconRender) -> QImage | None:
         assert gl is not None
         fbo = self._get_fbo(prepared.width, prepared.height)
@@ -427,24 +504,9 @@ class OffscreenIconRenderer:
             return None
 
         fbo.bind()
-        tex_ids: list[int] = []
         try:
             gl.glViewport(0, 0, prepared.width, prepared.height)
-            gl.glClearColor(0.0, 0.0, 0.0, 0.0)
             gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
-            gl.glDisable(gl.GL_BLEND)
-            gl.glEnable(gl.GL_DEPTH_TEST)
-            gl.glDepthFunc(gl.GL_LEQUAL)
-            gl.glEnable(gl.GL_NORMALIZE)
-            gl.glEnable(gl.GL_LIGHTING)
-            gl.glEnable(gl.GL_LIGHT0)
-            gl.glEnable(gl.GL_LIGHT1)
-            gl.glEnable(gl.GL_COLOR_MATERIAL)
-            gl.glColorMaterial(gl.GL_FRONT_AND_BACK, gl.GL_AMBIENT_AND_DIFFUSE)
-            gl.glLightModelfv(gl.GL_LIGHT_MODEL_AMBIENT, (ctypes.c_float * 4)(0.58, 0.58, 0.60, 1.0))
-            gl.glLightfv(gl.GL_LIGHT0, gl.GL_DIFFUSE, (ctypes.c_float * 4)(0.72, 0.72, 0.70, 1.0))
-            gl.glLightfv(gl.GL_LIGHT1, gl.GL_DIFFUSE, (ctypes.c_float * 4)(0.30, 0.32, 0.35, 1.0))
-            gl.glShadeModel(gl.GL_SMOOTH)
 
             gl.glMatrixMode(gl.GL_PROJECTION)
             gl.glLoadIdentity()
@@ -452,8 +514,8 @@ class OffscreenIconRenderer:
 
             gl.glMatrixMode(gl.GL_MODELVIEW)
             gl.glLoadIdentity()
-            gl.glLightfv(gl.GL_LIGHT0, gl.GL_POSITION, (ctypes.c_float * 4)(1.5, 2.5, 4.0, 0.0))
-            gl.glLightfv(gl.GL_LIGHT1, gl.GL_POSITION, (ctypes.c_float * 4)(-2.0, -1.0, 2.0, 0.0))
+            gl.glLightfv(gl.GL_LIGHT0, gl.GL_POSITION, (ctypes.c_float * 4)(1.5, 2.5, 3.5, 0.0))
+            gl.glLightfv(gl.GL_LIGHT1, gl.GL_POSITION, (ctypes.c_float * 4)(-2.5, -1.2, -1.5, 0.0))
             if prepared.modelview_rot is not None:
                 gl.glRotatef(prepared.modelview_rot[0], 1.0, 0.0, 0.0)
                 gl.glRotatef(prepared.modelview_rot[1], 0.0, 1.0, 0.0)
@@ -466,27 +528,8 @@ class OffscreenIconRenderer:
                     continue
                 r, g, b, _a = sm.color
                 if sm.texture_rgba and sm.texture_size[0] > 0 and sm.texture_size[1] > 0 and sm.uv_bytes:
-                    tex_id = int(gl.glGenTextures(1))
-                    tex_ids.append(tex_id)
+                    tex_id = self._get_or_upload_texture(sm.texture_rgba, sm.texture_size)
                     gl.glBindTexture(gl.GL_TEXTURE_2D, tex_id)
-                    gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1)
-                    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR)
-                    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST)
-                    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT)
-                    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_REPEAT)
-                    # CRITICAL: internalFormat=GL_RGB strips Unity's Smoothness/Paintable-Mask alpha channel
-                    # so opaque vehicle bodies never write alpha=0 into the transparent PNG framebuffer!
-                    gl.glTexImage2D(
-                        gl.GL_TEXTURE_2D,
-                        0,
-                        gl.GL_RGB,
-                        sm.texture_size[0],
-                        sm.texture_size[1],
-                        0,
-                        gl.GL_RGBA,
-                        gl.GL_UNSIGNED_BYTE,
-                        sm.texture_rgba,
-                    )
                     gl.glEnable(gl.GL_TEXTURE_2D)
                     gl.glEnableClientState(gl.GL_TEXTURE_COORD_ARRAY)
                     gl.glTexCoordPointer(2, gl.GL_FLOAT, 0, sm.uv_bytes)
@@ -506,12 +549,10 @@ class OffscreenIconRenderer:
             gl.glDisableClientState(gl.GL_VERTEX_ARRAY)
             return fbo.toImage()
         finally:
-            if tex_ids:
-                try:
-                    gl.glDeleteTextures(tex_ids)
-                except Exception:  # noqa: BLE001
-                    pass
             fbo.release()
+
+    def queue_save(self, img: QImage, dest_path: Path, *, on_saved: Callable[[Path], None] | None = None) -> None:
+        self._saver.submit(img, dest_path, on_saved=on_saved)
 
     def render_image(self, data: AssetPreviewData, *, unit_px: int = 128, max_dim: int = 384) -> QImage | None:
         """Render an AssetPreviewData into a transparent RGBA QImage (must be called on GUI thread)."""

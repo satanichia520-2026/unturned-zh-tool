@@ -7,7 +7,8 @@ import time
 from typing import Any, Callable
 
 from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QPushButton, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
+from qfluentwidgets import IndeterminateProgressBar, ProgressBar, TransparentPushButton
 
 from .core import OperationCancelled
 
@@ -168,26 +169,31 @@ class LoadingBanner(QWidget):
 
         self.label = QLabel("正在加载…")
         self.label.setObjectName("loadingText")
-        self.progress = QProgressBar()
-        self.progress.setTextVisible(True)
-        self.progress.setFixedHeight(16)
-        self.progress.setMinimumWidth(180)
-        self.progress.setMaximumWidth(280)
+        self.indeterminate = IndeterminateProgressBar(self)
+        self.indeterminate.setFixedWidth(220)
+        self.progress = ProgressBar(self)
+        self.progress.setFixedWidth(220)
+        self.progress.setHidden(True)
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("mutedHint")
 
-        self.cancel_btn = QPushButton("取消")
-        self.cancel_btn.setProperty("variant", "subtle")
+        self.cancel_btn = TransparentPushButton("取消")
         self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_btn.clicked.connect(self._on_cancel)
 
         layout.addWidget(self.label, 1)
+        layout.addWidget(self.indeterminate)
         layout.addWidget(self.progress)
+        layout.addWidget(self.count_label)
         layout.addWidget(self.cancel_btn)
         self.setHidden(True)
 
     def start(self, message: str = "正在扫描，请稍候…") -> None:
         self.label.setText(message)
-        self.progress.setRange(0, 0)  # indeterminate pulsing animation
-        self.progress.setFormat("")
+        self.progress.setHidden(True)
+        self.count_label.setText("")
+        self.indeterminate.setHidden(False)
+        self.indeterminate.start()
         self.cancel_btn.setEnabled(True)
         self.cancel_btn.setText("取消")
         self.setHidden(False)
@@ -196,14 +202,20 @@ class LoadingBanner(QWidget):
         if message:
             self.label.setText(message)
         if total > 0:
+            self.indeterminate.stop()
+            self.indeterminate.setHidden(True)
+            self.progress.setHidden(False)
             self.progress.setRange(0, total)
             self.progress.setValue(min(done, total))
-            self.progress.setFormat(f"{done}/{total}")
+            self.count_label.setText(f"{done}/{total}")
         else:
-            self.progress.setRange(0, 0)
-            self.progress.setFormat("")
+            self.progress.setHidden(True)
+            self.count_label.setText("")
+            self.indeterminate.setHidden(False)
+            self.indeterminate.start()
 
     def finish(self) -> None:
+        self.indeterminate.stop()
         self.setHidden(True)
 
     def _on_cancel(self) -> None:

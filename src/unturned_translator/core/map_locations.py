@@ -380,8 +380,8 @@ def _parse_nodes_dat_bytes(raw: bytes) -> tuple[int, list[_ParsedLegacyNode]] | 
                 payload = raw[pos : pos + size]
                 pos += size
                 nodes.append(_ParsedLegacyNode(3, (x, y, z), prefix, None, payload))
-            elif ntype == 4:  # DEADZONE
-                size = 4 + (1 if version >= 8 else 0)
+            elif ntype == 4:  # DEADZONE (DeadzoneType byte added in Nodes.dat v7)
+                size = 4 + (1 if version >= 7 else 0)
                 if pos + size > len(raw):
                     return None
                 payload = raw[pos : pos + size]
@@ -554,7 +554,7 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
         if l_idx in matched_legacy:
             continue
         loc_name = lnode.name or ""
-        if not has_hierarchy:
+        if not h_locs:
             category, reason = _classify_location(
                 name=loc_name,
                 is_visible_on_map=True,

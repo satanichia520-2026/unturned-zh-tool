@@ -16,18 +16,17 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
-    QTableWidget,
     QTableWidgetItem,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import FluentIcon, LineEdit, TableWidget, TogglePushButton
 
 from .async_worker import BackgroundTaskRunner, LoadingBanner
 from .core.comparison import FileDifference
@@ -49,7 +48,7 @@ from .core.unity_assets import resolve_asset_preview
 from .core.workshop import scan_workshop_entries
 from .icon_renderer import get_shared_icon_renderer, prepare_icon_render
 from .model_viewer import Model3DPreviewPanel
-from .ui_style import FlowLayout, make_button, make_card, theme_brush
+from .ui_style import FlowLayout, disable_smooth_scroll, make_button, make_card, theme_brush
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,10 +117,10 @@ class ManualPage(QWidget):
         self._preferred_preview_tab = "3d"  # "3d" | "2d"
 
         # Collapsible path card (Icons path moved to Settings page)
-        self.folder_path = QLineEdit()
+        self.folder_path = LineEdit()
         self.folder_path.setReadOnly(True)
         self.folder_path.setPlaceholderText("从“批量处理”/“版本对照”导入，或点击下方“打开文件夹…”")
-        self.english_path = QLineEdit()
+        self.english_path = LineEdit()
         self.english_path.setPlaceholderText("可单独选择某个 English.dat")
 
         path_form = QFormLayout()
@@ -142,19 +141,21 @@ class ManualPage(QWidget):
         # Responsive FlowLayout toolbar
         toolbar_card = make_card()
         toolbar_layout = FlowLayout(toolbar_card, margin=10, h_spacing=8, v_spacing=6)
-        self.open_folder_button = make_button("打开文件夹…", self._choose_folder, tooltip="按路径顺序打开目录内所有 English.dat")
-        self.reload_button = make_button("重新载入", self._reload_current, tooltip="重新读取当前 English.dat 和 Schinese.dat")
-        self.prev_button = make_button("上一份", lambda: self._move_queue(-1))
+        self.open_folder_button = make_button("打开文件夹…", self._choose_folder, icon=FluentIcon.FOLDER, tooltip="按路径顺序打开目录内所有 English.dat")
+        self.reload_button = make_button("重新载入", self._reload_current, icon=FluentIcon.SYNC, tooltip="重新读取当前 English.dat 和 Schinese.dat")
+        self.prev_button = make_button("上一份", lambda: self._move_queue(-1), icon=FluentIcon.LEFT_ARROW)
         self.save_button = make_button(
             "保存 Schinese.dat",
             self.save_current,
             variant="primary",
+            icon=FluentIcon.SAVE,
             tooltip="直接保存到同目录 Schinese.dat（支持半成品保存，仅写入已译键；Ctrl+S）",
         )
         self.next_button = make_button(
             "保存并下一份",
             lambda: self._move_queue(1),
             variant="primary",
+            icon=FluentIcon.RIGHT_ARROW,
             tooltip="有修改时先保存，再自动切换到队列中的下一份文件",
         )
         for btn in (self.open_folder_button, self.reload_button, self.prev_button, self.save_button, self.next_button):
@@ -171,7 +172,11 @@ class ManualPage(QWidget):
         self.summary.setWordWrap(True)
 
         # Left pane: entry keys + per-key status
-        self.entries = QTableWidget(0, 4)
+        self.entries = TableWidget()
+        self.entries.setColumnCount(4)
+        self.entries.setBorderVisible(True)
+        self.entries.setBorderRadius(8)
+        disable_smooth_scroll(self.entries)
         self.entries.setHorizontalHeaderLabels(("条目键", "英文原文", "中文译文", "状态"))
         self.entries.setColumnHidden(1, True)
         self.entries.setColumnHidden(2, True)
@@ -311,8 +316,11 @@ class ManualPage(QWidget):
         self.preview_stack.addWidget(self.model_viewer)  # index 0: 3D
         self.preview_stack.addWidget(self.image)  # index 1: 2D Icons
 
-        self.btn_mode_3d = make_button("3D 模型", lambda: self._switch_preview_tab("3d"), variant="subtle")
-        self.btn_mode_2d = make_button("2D 图片", lambda: self._switch_preview_tab("2d"), variant="subtle")
+        self.btn_mode_3d = TogglePushButton("3D 模型")
+        self.btn_mode_3d.setChecked(True)
+        self.btn_mode_3d.clicked.connect(lambda: self._switch_preview_tab("3d"))
+        self.btn_mode_2d = TogglePushButton("2D 图片")
+        self.btn_mode_2d.clicked.connect(lambda: self._switch_preview_tab("2d"))
         self.preview_switch_bar = QWidget()
         sw_layout = QHBoxLayout(self.preview_switch_bar)
         sw_layout.setContentsMargins(0, 0, 0, 0)
@@ -433,11 +441,8 @@ class ManualPage(QWidget):
 
     def _update_preview_switch_styles(self) -> None:
         is_3d = self.preview_stack.currentIndex() == 0
-        self.btn_mode_3d.setProperty("variant", "primary" if is_3d else "subtle")
-        self.btn_mode_2d.setProperty("variant", "primary" if not is_3d else "subtle")
-        for btn in (self.btn_mode_3d, self.btn_mode_2d):
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+        self.btn_mode_3d.setChecked(is_3d)
+        self.btn_mode_2d.setChecked(not is_3d)
 
     def apply_preview_settings(self) -> None:
         en_3d = self._read_bool_pref("prefs/preview_3d", True)
@@ -885,7 +890,6 @@ class ManualPage(QWidget):
             status_item.setBackground(tint if tint is not None else QBrush())
             status_item.setToolTip(tooltip)
         self.entries.blockSignals(False)
-        self.model_viewer.refresh_theme()
         self._dirty = True
         self._update_queue_banner()
         self.summary.setText("有未保存的修改（按 Ctrl+S 或点击“保存 Schinese.dat”写入）。")

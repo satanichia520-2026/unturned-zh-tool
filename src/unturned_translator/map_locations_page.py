@@ -8,17 +8,21 @@ from PySide6.QtCore import QSettings, Qt, Signal
 from PySide6.QtGui import QBrush, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QMessageBox,
-    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
+)
+from qfluentwidgets import (
+    ComboBox,
+    FluentIcon,
+    LineEdit,
+    SearchLineEdit,
+    TableWidget,
 )
 
 from .async_worker import BackgroundTaskRunner, LoadingBanner
@@ -33,7 +37,7 @@ from .core.map_locations import (
     save_map_locations,
 )
 from .map_preview_window import MapPreviewWindow
-from .ui_style import FlowLayout, make_button, make_card, theme_brush
+from .ui_style import FlowLayout, disable_smooth_scroll, make_button, make_card, theme_brush
 
 
 _CATEGORY_FILTERS = (
@@ -64,13 +68,13 @@ class MapLocationsPage(QWidget):
         path_layout = QHBoxLayout(path_card)
         path_layout.setContentsMargins(12, 10, 12, 10)
         path_layout.setSpacing(8)
-        self.map_path = QLineEdit()
+        self.map_path = LineEdit()
         self.map_path.setPlaceholderText("选择 Unturned 地图根目录（含 Level.hierarchy 或 Environment/Nodes.dat）…")
         last_map = str(self._settings.value("map_locations/root", ""))
         if last_map:
             self.map_path.setText(last_map)
-        self.browse_btn = make_button("浏览…", self._browse_map)
-        self.scan_btn = make_button("扫描读取", self.scan, variant="primary")
+        self.browse_btn = make_button("浏览…", self._browse_map, icon=FluentIcon.FOLDER)
+        self.scan_btn = make_button("扫描读取", self.scan, variant="primary", icon=FluentIcon.SYNC)
         path_layout.addWidget(QLabel("地图目录"))
         path_layout.addWidget(self.map_path, 1)
         path_layout.addWidget(self.browse_btn)
@@ -86,34 +90,40 @@ class MapLocationsPage(QWidget):
             "保存修改 (Ctrl+S)",
             self.save_changes,
             variant="primary",
+            icon=FluentIcon.SAVE,
             tooltip="将地名译文写入地图根目录的 Schinese.dat（保留其他词条，覆盖前自动 .bak 备份，不改动地图本体）",
         )
         self.radar_preview_btn = make_button(
             "地图雷达预览…",
             self.open_radar_preview,
             variant="primary",
+            icon=FluentIcon.GLOBE,
             tooltip="弹出独立地图窗口预览 GPS 卫星图 / 纸质地图及地名实时显示效果",
         )
         self.export_xlsx_btn = make_button(
             "导出 Excel…",
             self.export_excel,
+            icon=FluentIcon.DOWNLOAD,
             tooltip="导出地图地名清单（含 Schinese.dat 键名与译名）到 .xlsx，便于外部批量翻译",
         )
         self.import_xlsx_btn = make_button(
             "导入 Excel…",
             self.import_excel,
+            icon=FluentIcon.FOLDER_ADD,
             tooltip="从编辑好的地图地名 .xlsx 读取中文译名并填入表格（核对后再点击保存）",
         )
         self.clear_selected_btn = make_button(
             "清空选中译文",
             self.clear_selected,
             variant="subtle",
+            icon=FluentIcon.ERASE_TOOL,
             tooltip="清空选中行的中文译名（保存后将从 Schinese.dat 移除对应地名键，回退显示英文原名）",
         )
         self.revert_all_btn = make_button(
             "撤销全部未保存修改",
             self.revert_all,
             variant="subtle",
+            icon=FluentIcon.CANCEL,
             tooltip="放弃所有尚未保存的表格修改，恢复到上次保存的状态",
         )
         for widget in (
@@ -129,12 +139,13 @@ class MapLocationsPage(QWidget):
         # Filter bar
         filter_bar = QHBoxLayout()
         filter_bar.setSpacing(8)
-        self.category_filter = QComboBox()
+        self.category_filter = ComboBox()
+        self.category_filter.setMinimumWidth(168)
         for code, label in _CATEGORY_FILTERS:
-            self.category_filter.addItem(label, code)
+            self.category_filter.addItem(label, userData=code)
         self.category_filter.currentIndexChanged.connect(self._apply_filters)
 
-        self.search_input = QLineEdit()
+        self.search_input = SearchLineEdit()
         self.search_input.setClearButtonEnabled(True)
         self.search_input.setPlaceholderText("按英文原名、中文译名、键名或备注关键词筛选…")
         self.search_input.textChanged.connect(self._apply_filters)
@@ -148,7 +159,11 @@ class MapLocationsPage(QWidget):
         self.summary.setWordWrap(True)
 
         # Table card
-        self.table = QTableWidget(0, 7)
+        self.table = TableWidget()
+        self.table.setColumnCount(7)
+        self.table.setBorderVisible(True)
+        self.table.setBorderRadius(8)
+        disable_smooth_scroll(self.table)
         self.table.setHorizontalHeaderLabels(
             (
                 "区域分类",
@@ -169,12 +184,15 @@ class MapLocationsPage(QWidget):
             | QAbstractItemView.EditTrigger.AnyKeyPressed
         )
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(0, 96)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(4, 72)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(5, 118)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.table.itemChanged.connect(self._on_cell_edited)
         self.table.currentCellChanged.connect(self._on_current_row_changed)
@@ -368,48 +386,52 @@ class MapLocationsPage(QWidget):
             return
 
         self._visible_nodes = [node for node in self._doc.nodes if self._matches_node(node)]
+        self.table.setUpdatesEnabled(False)
         self.table.blockSignals(True)
-        self.table.setRowCount(len(self._visible_nodes))
+        try:
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(self._visible_nodes))
 
-        ro_flags = Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled
-        edit_flags = ro_flags | Qt.ItemFlag.ItemIsEditable
+            ro_flags = Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled
+            edit_flags = ro_flags | Qt.ItemFlag.ItemIsEditable
+            main_brush = theme_brush("success")
+            other_brush = theme_brush("warning")
 
-        for row, node in enumerate(self._visible_nodes):
-            current_target = self._edits.get(node.node_id, node.translated_name)
-            is_dirty = current_target.strip() != node.translated_name.strip()
-            is_translated = bool(current_target.strip())
+            for row, node in enumerate(self._visible_nodes):
+                current_target = self._edits.get(node.node_id, node.translated_name)
+                is_dirty = current_target.strip() != node.translated_name.strip()
+                is_translated = bool(current_target.strip())
 
-            cat_item = QTableWidgetItem(str(node.category))
-            cat_item.setFlags(ro_flags)
-            cat_item.setBackground(
-                theme_brush("success") if node.category is LocationCategory.MAIN_MAP else theme_brush("warning")
-            )
+                cat_item = QTableWidgetItem(str(node.category))
+                cat_item.setFlags(ro_flags)
+                cat_item.setBackground(main_brush if node.category is LocationCategory.MAIN_MAP else other_brush)
 
-            key_item = QTableWidgetItem(node.dat_key)
-            key_item.setFlags(ro_flags)
-            key_item.setData(Qt.ItemDataRole.UserRole, node.node_id)
-            key_item.setToolTip(f"节点 ID：{node.display_id}\n写入 Schinese.dat 的键名：{node.dat_key}")
+                key_item = QTableWidgetItem(node.dat_key)
+                key_item.setFlags(ro_flags)
+                key_item.setData(Qt.ItemDataRole.UserRole, node.node_id)
+                key_item.setToolTip(f"节点 ID：{node.display_id}\n写入 Schinese.dat 的键名：{node.dat_key}")
 
-            orig_item = QTableWidgetItem(node.name)
-            orig_item.setFlags(ro_flags)
+                orig_item = QTableWidgetItem(node.name)
+                orig_item.setFlags(ro_flags)
 
-            target_item = QTableWidgetItem(current_target)
-            target_item.setFlags(edit_flags)
-            self._style_target_cell(target_item, is_dirty=is_dirty, is_translated=is_translated)
+                target_item = QTableWidgetItem(current_target)
+                target_item.setFlags(edit_flags)
+                self._style_target_cell(target_item, is_dirty=is_dirty, is_translated=is_translated)
 
-            vis_item = QTableWidgetItem("显示" if node.is_visible_on_map else "隐藏")
-            vis_item.setFlags(ro_flags)
+                vis_item = QTableWidgetItem("显示" if node.is_visible_on_map else "隐藏")
+                vis_item.setFlags(ro_flags)
 
-            pos_item = QTableWidgetItem(node.position_xz_text)
-            pos_item.setFlags(ro_flags)
+                pos_item = QTableWidgetItem(node.position_xz_text)
+                pos_item.setFlags(ro_flags)
 
-            reason_item = QTableWidgetItem(node.category_reason)
-            reason_item.setFlags(ro_flags)
+                reason_item = QTableWidgetItem(node.category_reason)
+                reason_item.setFlags(ro_flags)
 
-            for col, item in enumerate((cat_item, key_item, orig_item, target_item, vis_item, pos_item, reason_item)):
-                self.table.setItem(row, col, item)
-
-        self.table.blockSignals(False)
+                for col, item in enumerate((cat_item, key_item, orig_item, target_item, vis_item, pos_item, reason_item)):
+                    self.table.setItem(row, col, item)
+        finally:
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
         self._update_summary()
 
     @staticmethod

@@ -902,6 +902,141 @@ class CoreFeatureTests(unittest.TestCase):
             self.assertEqual(base_by_id[39], 2)    # 6 Planks = 2 batches * 1 Log = 2 Logs from Vanilla
             self.assertTrue(rifle_rec.blueprints[1].is_repair)
 
+    def test_asset_catalog_live_localization_refresh_and_updater_version_parsing(self):
+        from unturned_translator.core.updater import (
+            is_newer_version,
+            parse_github_release_payload,
+            parse_version_tuple,
+        )
+
+        # Semantic version comparisons
+        self.assertEqual(parse_version_tuple("v1.6.0"), (1, 6, 0))
+        self.assertTrue(is_newer_version("v1.6.1", "1.6.0"))
+        self.assertTrue(is_newer_version("v1.10.0", "1.9.9"))
+        self.assertFalse(is_newer_version("v1.6.0", "1.6.0"))
+        self.assertFalse(is_newer_version("v1.5.9", "1.6.0"))
+
+        payload = {
+            "tag_name": "v1.7.0",
+            "name": "未转变者汉化 v1.7.0",
+            "published_at": "2026-12-22T10:00:00Z",
+            "body": "## 更新内容\n- 性能优化\n- 新增更新检测",
+            "html_url": "https://github.com/satanichia520-2026/unturned-zh-tool/releases/tag/v1.7.0",
+            "assets": [
+                {
+                    "name": "unturned-zh-tool-v1.7.0.exe",
+                    "browser_download_url": "https://github.com/satanichia520-2026/unturned-zh-tool/releases/download/v1.7.0/unturned-zh-tool-v1.7.0.exe",
+                }
+            ],
+        }
+        info = parse_github_release_payload(payload, "1.6.0")
+        self.assertTrue(info.has_update)
+        self.assertEqual(info.latest_version, "1.7.0")
+        self.assertEqual(info.published_at, "2026-12-22")
+        self.assertTrue(info.download_url.endswith(".exe"))
+
+        # AssetCatalog live localization refresh without rescanning
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            item_dir = root / "Bundles" / "Items" / "Guns" / "Nova"
+            item_dir.mkdir(parents=True)
+            (item_dir / "Nova.dat").write_text("GUID 11112222333344445555666677778888\nType Gun\nID 9500\n", encoding="utf-8")
+            (item_dir / "English.dat").write_text("Name Nova\nDescription Original text.\n", encoding="utf-8")
+
+            cat = scan_asset_catalog(root)
+            rec = cat.resolve_item(9500)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.chinese_name, "")
+            self.assertIsNone(rec.schinese_dat)
+
+            # Write Schinese.dat externally and refresh just that folder
+            (item_dir / "Schinese.dat").write_text("Name 新星步枪\nDescription 最新中文描述。\n", encoding="utf-8")
+            updated = cat.refresh_folder_localization(item_dir)
+            self.assertEqual(len(updated), 1)
+            refreshed = cat.resolve_item(9500)
+            self.assertEqual(refreshed.display_name, "新星步枪")
+            self.assertEqual(refreshed.chinese_desc, "最新中文描述。")
+            self.assertEqual(refreshed.schinese_dat, item_dir / "Schinese.dat")
+
+    def test_unity_material_fast_property_name_and_tex_cache_isolation(self):
+        from types import SimpleNamespace
+        from PIL import Image
+        from unturned_translator.core.unity_assets import _extract_material, clear_bundle_cache
+
+        clear_bundle_cache()
+
+        class _FakeFastPropertyName:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        def _make_renderer(bundle_name: str, cab_name: str, rgba_color: tuple[int, int, int, int], use_fast_prop: bool):
+            img = Image.new("RGBA", (4, 4), rgba_color)
+            env_obj = SimpleNamespace(path=f"/fake/{bundle_name}")
+            bf_obj = SimpleNamespace(name=f"{bundle_name}.unity3d", parent=env_obj)
+            af_obj = SimpleNamespace(name=cab_name, parent=bf_obj)
+            tex_pptr = SimpleNamespace(
+                path_id=3,
+                file_id=0,
+                assetsfile=af_obj,
+                read=lambda: SimpleNamespace(image=img),
+            )
+            k_col = _FakeFastPropertyName("_Color") if use_fast_prop else "_Color"
+            k_tex = _FakeFastPropertyName("_MainTex") if use_fast_prop else "_MainTex"
+            props = SimpleNamespace(
+                m_Colors=[(k_col, SimpleNamespace(r=0.9, g=0.8, b=0.7, a=1.0))],
+                m_TexEnvs=[(k_tex, SimpleNamespace(m_Texture=tex_pptr))],
+            )
+            mat_pptr = SimpleNamespace(path_id=10, read=lambda: SimpleNamespace(m_SavedProperties=props))
+            return SimpleNamespace(m_Materials=[mat_pptr])
+
+        # Two legacy .unity3d bundles BOTH having texture path_id=3 must never collide in _TEX_CACHE,
+        # and Unity 5 FastPropertyName keys must still extract _Color and _MainTex cleanly.
+        mr_a = _make_renderer("ItemA", "CAB-aaa", (20, 180, 40, 255), use_fast_prop=False)
+        mr_b = _make_renderer("ItemB", "CAB-bbb", (200, 30, 30, 255), use_fast_prop=True)
+
+        col_a, rgba_a, size_a = _extract_material(mr_a, 0)
+        col_b, rgba_b, size_b = _extract_material(mr_b, 0)
+
+        self.assertEqual(size_a, (4, 4))
+        self.assertEqual(size_b, (4, 4))
+        self.assertIsNotNone(rgba_a)
+        self.assertIsNotNone(rgba_b)
+        self.assertNotEqual(rgba_a, rgba_b)
+        self.assertEqual(tuple(rgba_a[:3]), (20, 180, 40))
+        self.assertEqual(tuple(rgba_b[:3]), (200, 30, 30))
+        self.assertAlmostEqual(col_b[0], 0.9, places=3)
+
+    def test_legacy_nodes_dat_v7_deadzone_and_hierarchy_without_locations(self):
+        import struct
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            map_dir = root / "LegacyMap"
+            (map_dir / "Environment").mkdir(parents=True)
+            # Large 4096 (+-2048)
+            (map_dir / "Level.dat").write_bytes(bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0]))
+            # Level.hierarchy exists (e.g. WaterVolumes only), zero LocationDevkitNode entries
+            (map_dir / "Level.hierarchy").write_text(
+                '"Available_Instance_ID" "10"\n"Items"\n[\n\t{\n\t\t"Type" "SDG.Framework.Water.WaterVolume, Assembly-CSharp"\n\t\t"Instance_ID" "1"\n\t\t"Item" {}\n\t}\n]\n',
+                encoding="utf-8",
+            )
+            # Nodes.dat version 7: 1 Location + 1 Deadzone (4B radius + 1B deadzone_type) + 1 Location
+            buf = bytearray([7, 3])
+            name1 = b"Lamia"
+            buf += struct.pack("<fffB", 52.0, 20.0, -1180.0, 0) + bytes([len(name1)]) + name1
+            buf += struct.pack("<fffB", -500.0, 10.0, 400.0, 4) + struct.pack("<fB", 1.0, 0)
+            name2 = b"Kamena Vourla Beach"
+            buf += struct.pack("<fffB", 1265.0, 15.0, -1536.0, 0) + bytes([len(name2)]) + name2
+            (map_dir / "Environment" / "Nodes.dat").write_bytes(bytes(buf))
+
+            doc = load_map_locations(map_dir)
+            self.assertTrue(doc.nodes_dat_parsed)
+            self.assertEqual(doc.nodes_dat_version, 7)
+            self.assertEqual(len(doc.nodes), 2)
+            self.assertEqual(doc.main_count, 2)
+            self.assertEqual([n.name for n in doc.nodes], ["Lamia", "Kamena Vourla Beach"])
+            self.assertEqual(doc.nodes[1].dat_key, "Kamena_Vourla_Beach")
+
 
 if __name__ == "__main__":
     unittest.main()

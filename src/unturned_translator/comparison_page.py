@@ -4,23 +4,28 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
+import time
 
-from PySide6.QtCore import QEvent, QSettings, Qt, Signal
+from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush
 from PySide6.QtWidgets import (
-    QComboBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QSplitter,
-    QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+)
+from qfluentwidgets import (
+    ComboBox,
+    FluentIcon,
+    LineEdit,
+    SearchLineEdit,
+    TreeWidget,
 )
 
 from .async_worker import BackgroundTaskRunner, LoadingBanner
@@ -34,7 +39,7 @@ from .core.migration import (
     inspect_differences,
 )
 from .manual_page import ManualQueueItem
-from .ui_style import FlowLayout, make_button, make_card, theme_brush
+from .ui_style import FlowLayout, disable_smooth_scroll, make_button, make_card, theme_brush
 
 
 _FILTER_OPTIONS = (
@@ -67,14 +72,19 @@ class ComparisonPage(QWidget):
         self._visible_inspections: list[ComparisonInspection] = []
         self._checked_relpaths: set[Path] = set()
         self._last_new_root: Path | None = None
+        self._last_filter_ts = 0.0
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(90)
+        self._search_timer.timeout.connect(self._apply_filter)
 
         # Top path card
-        self.mode = QComboBox()
+        self.mode = ComboBox()
         self.mode.addItems(("整个文件夹", "单个 English.dat"))
         self.mode.currentIndexChanged.connect(self._clear_result)
 
-        self.old_path = QLineEdit()
-        self.new_path = QLineEdit()
+        self.old_path = LineEdit()
+        self.new_path = LineEdit()
         self.old_path.setPlaceholderText("选择旧版文件夹（含之前的汉化）")
         self.new_path.setPlaceholderText("选择新版文件夹（更新后的版本）")
         if saved_old := str(self._settings.value("compare/old_path", "")):
@@ -98,21 +108,24 @@ class ComparisonPage(QWidget):
         # Responsive FlowLayout toolbar
         toolbar_card = make_card()
         toolbar_layout = FlowLayout(toolbar_card, margin=10, h_spacing=8, v_spacing=6)
-        self.run_button = make_button("开始对照", self._compare, variant="primary")
+        self.run_button = make_button("开始对照", self._compare, variant="primary", icon=FluentIcon.SYNC)
         self.copy_old_button = make_button(
             "复制旧译到新版…",
             self._copy_old_translations,
+            icon=FluentIcon.COPY,
             tooltip="对新旧英文完全无变化的文件，直接把旧版有效 Schinese.dat 复制到新版目录",
         )
         self.send_batch_button = make_button(
             "所选项送入批量处理",
             self._send_to_workshop,
             variant="primary",
+            icon=FluentIcon.FOLDER,
             tooltip="将已勾选项目（未勾选则用当前筛选结果）导入“批量处理”页的目录树视图，便于继续筛选或导出 Excel",
         )
         self.send_manual_button = make_button(
             "所选项送入人工汉化",
             self._send_to_manual,
+            icon=FluentIcon.EDIT,
             tooltip="将已勾选项目（未勾选则用当前选中行）直接打开到“人工汉化”页，显示旧版英文/旧版中文参考",
         )
         for btn in (self.run_button, self.copy_old_button, self.send_batch_button, self.send_manual_button):
@@ -123,15 +136,16 @@ class ComparisonPage(QWidget):
         self.summary.setWordWrap(True)
 
         # Filter & selection bar
-        self.filter_combo = QComboBox()
+        self.filter_combo = ComboBox()
+        self.filter_combo.setMinimumWidth(168)
         for code, label in _FILTER_OPTIONS:
-            self.filter_combo.addItem(label, code)
+            self.filter_combo.addItem(label, userData=code)
         self.filter_combo.currentIndexChanged.connect(self._apply_filter)
 
-        self.search_input = QLineEdit()
+        self.search_input = SearchLineEdit()
         self.search_input.setClearButtonEnabled(True)
         self.search_input.setPlaceholderText("按相对路径关键词筛选…")
-        self.search_input.textChanged.connect(self._apply_filter)
+        self.search_input.textChanged.connect(self._on_search_changed)
 
         self.filter_summary = QLabel("")
         self.filter_summary.setObjectName("mutedHint")
@@ -147,14 +161,22 @@ class ComparisonPage(QWidget):
         filter_bar.addWidget(self.filter_summary)
 
         # Results tree
-        self.results = QTreeWidget()
+        self.results = TreeWidget()
+        self.results.setBorderVisible(True)
+        self.results.setBorderRadius(8)
+        disable_smooth_scroll(self.results)
         self.results.setHeaderLabels(("选择", "状态", "相对路径", "旧版中文", "新版中文", "变更键", "建议操作"))
         self.results.setRootIsDecorated(False)
         self.results.setAlternatingRowColors(True)
         res_header = self.results.header()
         res_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.results.setColumnWidth(0, 52)
+        self.results.setColumnWidth(1, 70)
         res_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.results.setColumnWidth(3, 82)
+        self.results.setColumnWidth(4, 72)
+        self.results.setColumnWidth(5, 110)
+        self.results.setColumnWidth(6, 132)
         res_header.setStretchLastSection(False)
         self.results.currentItemChanged.connect(self._show_keys)
         self.results.itemChanged.connect(self._on_result_check_changed)
@@ -173,7 +195,9 @@ class ComparisonPage(QWidget):
         # Key diff panel
         self.key_summary = QLabel("点击上方文件查看逐键英文/中文差异。")
         self.key_summary.setObjectName("sectionTitle")
-        self.keys = QTreeWidget()
+        self.keys = TreeWidget()
+        self.keys.setBorderVisible(True)
+        self.keys.setBorderRadius(8)
         self.keys.setHeaderLabels(("英文变化", "审核提示", "键", "旧版英文", "新版英文", "旧版中文", "新版中文"))
         self.keys.setRootIsDecorated(False)
         self.keys.setAlternatingRowColors(True)
@@ -224,18 +248,18 @@ class ComparisonPage(QWidget):
                     return True
         return super().eventFilter(watched, event)
 
-    def _path_row(self, target: QLineEdit) -> QWidget:
+    def _path_row(self, target: LineEdit) -> QWidget:
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
         layout.addWidget(target, 1)
-        btn = make_button("浏览…", lambda: self._browse(target))
+        btn = make_button("浏览…", lambda: self._browse(target), icon=FluentIcon.FOLDER)
         self._browse_buttons.append(btn)
         layout.addWidget(btn)
         return row
 
-    def _browse(self, target: QLineEdit) -> None:
+    def _browse(self, target: LineEdit) -> None:
         if self._runner.is_running:
             return
         start_dir = target.text().strip() or str(self._settings.value("paths/unturned_workshop", ""))
@@ -392,54 +416,83 @@ class ComparisonPage(QWidget):
             return False
         return True
 
+    def _on_search_changed(self, _text: str) -> None:
+        now = time.monotonic()
+        if not self._search_timer.isActive() and (now - self._last_filter_ts) >= 0.08:
+            self._apply_filter()
+        else:
+            self._search_timer.start()
+
     def _apply_filter(self) -> None:
+        self._search_timer.stop()
+        self._last_filter_ts = time.monotonic()
+        self.results.setUpdatesEnabled(False)
         self.results.blockSignals(True)
-        self.results.clear()
-        self.keys.clear()
-        if not self._inspections:
-            self.results.blockSignals(False)
-            self.filter_summary.setText("")
-            return
+        try:
+            self.results.clear()
+            self.keys.clear()
+            if not self._inspections:
+                self.filter_summary.setText("")
+                return
 
-        self._visible_inspections = [item for item in self._inspections if self._matches_filter(item)]
-        for inspection in self._visible_inspections:
-            diff = inspection.difference
-            old_zh_label = "有" if inspection.old_chinese_translated else ("英文占位" if inspection.has_old_chinese else "无")
-            new_zh_label = "有" if inspection.has_new_chinese else "无"
-            values = (
-                "",
-                str(diff.change),
-                str(diff.relative_path),
-                old_zh_label,
-                new_zh_label,
-                inspection.key_change_summary,
-                str(inspection.action),
-            )
-            row = QTreeWidgetItem(values)
-            row.setData(0, Qt.ItemDataRole.UserRole, diff)
-            row.setData(1, Qt.ItemDataRole.UserRole, inspection)
-            if diff.new_path is not None:
-                row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                row.setCheckState(
-                    0,
-                    Qt.CheckState.Checked if diff.relative_path in self._checked_relpaths else Qt.CheckState.Unchecked,
+            self._visible_inspections = [item for item in self._inspections if self._matches_filter(item)]
+            rows: list[QTreeWidgetItem] = []
+            danger_brush = theme_brush("danger")
+            warning_brush = theme_brush("warning")
+            success_brush = theme_brush("success")
+            orange_brush = theme_brush("orange")
+            info_brush = theme_brush("info")
+
+            for inspection in self._visible_inspections:
+                diff = inspection.difference
+                old_zh_label = "有" if inspection.old_chinese_translated else ("英文占位" if inspection.has_old_chinese else "无")
+                new_zh_label = "有" if inspection.has_new_chinese else "无"
+                values = (
+                    "",
+                    str(diff.change),
+                    str(diff.relative_path),
+                    old_zh_label,
+                    new_zh_label,
+                    inspection.key_change_summary,
+                    str(inspection.action),
                 )
-            tooltip = f"旧版：{diff.old_path or '无'}\n新版：{diff.new_path or '无'}"
-            if inspection.issue:
-                tooltip += f"\n提示：{inspection.issue}"
-            row.setToolTip(2, tooltip)
-            row.setToolTip(5, inspection.key_change_summary)
-            row.setToolTip(6, str(inspection.action))
+                row = QTreeWidgetItem(values)
+                row.setData(0, Qt.ItemDataRole.UserRole, diff)
+                row.setData(1, Qt.ItemDataRole.UserRole, inspection)
+                if diff.new_path is not None:
+                    row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    row.setCheckState(
+                        0,
+                        Qt.CheckState.Checked if diff.relative_path in self._checked_relpaths else Qt.CheckState.Unchecked,
+                    )
+                tooltip = f"旧版：{diff.old_path or '无'}\n新版：{diff.new_path or '无'}"
+                if inspection.issue:
+                    tooltip += f"\n提示：{inspection.issue}"
+                row.setToolTip(2, tooltip)
+                row.setToolTip(5, inspection.key_change_summary)
+                row.setToolTip(6, str(inspection.action))
 
-            tint = self._row_tint(inspection)
-            if tint is not None:
-                row.setBackground(1, tint)
-                row.setBackground(6, tint)
-            self.results.addTopLevelItem(row)
+                tint: QBrush | None = None
+                if inspection.action is RecommendedAction.NEEDS_CHECK:
+                    tint = danger_brush
+                elif diff.change is Change.MODIFIED:
+                    tint = warning_brush
+                elif inspection.can_direct_copy:
+                    tint = success_brush
+                elif inspection.action is RecommendedAction.OLD_UNTRANSLATED:
+                    tint = orange_brush
+                elif diff.change is Change.ADDED:
+                    tint = info_brush
+                if tint is not None:
+                    row.setBackground(1, tint)
+                    row.setBackground(6, tint)
+                rows.append(row)
 
-        self.results.blockSignals(False)
-        for col in (1, 3, 4, 5, 6):
-            self.results.resizeColumnToContents(col)
+            if rows:
+                self.results.addTopLevelItems(rows)
+        finally:
+            self.results.blockSignals(False)
+            self.results.setUpdatesEnabled(True)
         self._update_filter_summary()
 
     @staticmethod

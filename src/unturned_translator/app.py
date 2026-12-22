@@ -1,38 +1,95 @@
-"""Desktop application entry point."""
+"""Desktop application entry point built on PySide6-Fluent-Widgets (Win11 Fluent Design)."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QIcon, QKeySequence, QShortcut
-from PySide6.QtWidgets import QApplication, QKeySequenceEdit, QMainWindow, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import QApplication, QKeySequenceEdit, QWidget
+from qfluentwidgets import (
+    FluentIcon,
+    FluentWindow,
+    InfoBar,
+    InfoBarPosition,
+    NavigationItemPosition,
+    SystemThemeListener,
+)
 
 from . import __version__
 from .asset_browser_page import AssetBrowserPage
+from .async_worker import BackgroundTaskRunner
 from .comparison_page import ComparisonPage
+from .core.updater import UpdateInfo, check_latest_release
 from .manual_page import ManualPage, ManualQueueItem
 from .map_locations_page import MapLocationsPage
 from .settings_page import SettingsPage
 from .shortcuts import SHORTCUT_SPECS
-from .ui_style import ToastBanner, apply_theme, load_theme_config
+from .ui_style import apply_theme, load_theme_config
+from .update_ui import UpdateDetailDialog, UpdateNoticePopup
 from .workshop_page import WorkshopPage
 
 
-class MainWindow(QMainWindow):
+class _FluentNavAdapter(QObject):
+    """Lightweight adapter providing QTabWidget-like page switching synced with FluentWindow sidebar."""
+
+    currentChanged = Signal(int)
+
+    def __init__(self, window: FluentWindow) -> None:
+        super().__init__(window)
+        self._window = window
+        self._pages: list[tuple[QWidget, str]] = []
+        window.stackedWidget.currentChanged.connect(self.currentChanged.emit)
+
+    def register(self, widget: QWidget, title: str) -> None:
+        self._pages.append((widget, title))
+
+    def count(self) -> int:
+        return len(self._pages)
+
+    def tabText(self, index: int) -> str:
+        if 0 <= index < len(self._pages):
+            return self._pages[index][1]
+        return ""
+
+    def currentWidget(self) -> QWidget | None:
+        return self._window.stackedWidget.currentWidget()
+
+    def setCurrentWidget(self, widget: QWidget) -> None:
+        self._window.switchTo(widget)
+
+    def setCurrentIndex(self, index: int) -> None:
+        if 0 <= index < len(self._pages):
+            self._window.switchTo(self._pages[index][0])
+
+
+class MainWindow(FluentWindow):
     def __init__(self, settings: QSettings | None = None) -> None:
-        super().__init__()
         self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
         apply_theme(load_theme_config(self._settings))
+        super().__init__()
 
         self.setWindowTitle(f"未转变者汉化 v{__version__}")
-        self.resize(1200, 780)
-        self.setMinimumSize(780, 540)
+        icon = _app_icon()
+        if not icon.isNull():
+            self.setWindowIcon(icon)
+        self.resize(1240, 800)
+        self.setMinimumSize(820, 560)
         if saved_geom := self._settings.value("window/geometry"):
             self.restoreGeometry(saved_geom)
 
-        self.tabs = QTabWidget()
+        # Keep solid Win11 4-layer shell colors (L0 sidebar/titlebar darker than L1 content canvas)
+        self.setCustomBackgroundColor(QColor("#e8edf4"), QColor("#17171a"))
+        self.setBackgroundColor(self._normalBackgroundColor())
+
+        self.navigationInterface.setReturnButtonVisible(False)
+        self.navigationInterface.setExpandWidth(196)
+        self.navigationInterface.setMinimumExpandWidth(1000)
+        # Instant tab switching without 300ms whole-page geometry animation (eliminates stutter on OpenGL/table pages)
+        self.stackedWidget.setAnimationEnabled(False)
+        self.tabs = _FluentNavAdapter(self)
+
         self.manual_page = ManualPage(settings=self._settings)
         self.workshop_page = WorkshopPage(self.manual_page, self.tabs, settings=self._settings)
         self.comparison_page = ComparisonPage(self.manual_page, self.workshop_page, self.tabs, settings=self._settings)
@@ -40,22 +97,32 @@ class MainWindow(QMainWindow):
         self.asset_browser_page = AssetBrowserPage(settings=self._settings)
         self.settings_page = SettingsPage(settings=self._settings)
 
-        self.tabs.addTab(self.workshop_page, "批量处理")
-        self.tabs.addTab(self.manual_page, "人工汉化")
-        self.tabs.addTab(self.comparison_page, "版本对照")
-        self.tabs.addTab(self.map_locations_page, "地图地名汉化")
-        self.tabs.addTab(self.asset_browser_page, "资产浏览器")
-        self.tabs.addTab(self.settings_page, "设置")
+        # FluentWindow requires unique objectName on every sub-interface
+        self.workshop_page.setObjectName("workshopPage")
+        self.manual_page.setObjectName("manualPage")
+        self.comparison_page.setObjectName("comparisonPage")
+        self.map_locations_page.setObjectName("mapLocationsPage")
+        self.asset_browser_page.setObjectName("assetBrowserPage")
+        self.settings_page.setObjectName("settingsPage")
 
-        wrapper = QWidget()
-        wrapper_layout = QVBoxLayout(wrapper)
-        wrapper_layout.setContentsMargins(10, 10, 10, 8)
-        wrapper_layout.addWidget(self.tabs)
-        self.setCentralWidget(wrapper)
-        self.statusBar().showMessage("English.dat 始终只读｜后台异步扫描不卡顿｜保存覆盖前自动 .bak 备份")
+        nav_items = (
+            (self.workshop_page, FluentIcon.FOLDER, "批量处理", NavigationItemPosition.TOP),
+            (self.manual_page, FluentIcon.EDIT, "人工汉化", NavigationItemPosition.TOP),
+            (self.comparison_page, FluentIcon.SYNC, "版本对照", NavigationItemPosition.TOP),
+            (self.map_locations_page, FluentIcon.GLOBE, "地图地名汉化", NavigationItemPosition.TOP),
+            (self.asset_browser_page, FluentIcon.TILES, "资产浏览器", NavigationItemPosition.TOP),
+            (self.settings_page, FluentIcon.SETTING, "设置", NavigationItemPosition.BOTTOM),
+        )
+        for widget, nav_icon, title, pos in nav_items:
+            self.addSubInterface(widget, nav_icon, title, position=pos)
+            self.tabs.register(widget, title)
 
-        self.toast = ToastBanner(self)
+        self.update_popup = UpdateNoticePopup(self)
+        self.update_popup.view_details_requested.connect(self._show_update_dialog)
+        self.update_popup.ignore_requested.connect(self._ignore_update_version)
+        self._startup_update_runner = BackgroundTaskRunner(self)
         self._shortcuts: dict[str, QShortcut] = {}
+
         self.settings_page.theme_changed.connect(self._on_theme_changed)
         self.settings_page.preview_settings_changed.connect(self._on_preview_or_paths_changed)
         self.settings_page.paths_changed.connect(self._on_preview_or_paths_changed)
@@ -66,6 +133,8 @@ class MainWindow(QMainWindow):
         self.asset_browser_page.browser_prefs_synced.connect(self.settings_page.sync_external_browser_prefs)
         self.asset_browser_page.icons_saved.connect(self.settings_page._refresh_path_status)
         self.manual_page.icons_saved.connect(self.settings_page._refresh_path_status)
+        self.manual_page.file_saved.connect(self.asset_browser_page.refresh_localization_for_file)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
 
         for page in (
             self.workshop_page,
@@ -78,6 +147,16 @@ class MainWindow(QMainWindow):
             page.notify_requested.connect(self.show_toast)
 
         self.reload_shortcuts()
+        self._sys_theme_listener: SystemThemeListener | None = None
+        if QGuiApplication.platformName() != "offscreen":
+            try:
+                self._sys_theme_listener = SystemThemeListener(self)
+                self._sys_theme_listener.systemThemeChanged.connect(self._on_system_theme_changed)
+                self._sys_theme_listener.start()
+            except Exception:  # noqa: BLE001
+                self._sys_theme_listener = None
+        if self.settings_page.auto_check_updates_enabled() and QGuiApplication.platformName() != "offscreen":
+            QTimer.singleShot(1800, self.check_updates_on_startup)
 
     def reload_shortcuts(self) -> None:
         """Bind or rebind all user-configured QShortcuts cleanly without ambiguity."""
@@ -88,7 +167,6 @@ class MainWindow(QMainWindow):
         self._shortcuts.clear()
 
         bindings = self.settings_page.shortcuts()
-        # Group action_ids by normalized key sequence so cross-scope identical keys share ONE QShortcut cleanly
         seq_to_actions: dict[str, list[str]] = {}
         for spec in SHORTCUT_SPECS:
             seq = bindings.get(spec.action_id, "").strip()
@@ -102,7 +180,6 @@ class MainWindow(QMainWindow):
             shortcut.activated.connect(lambda aids=tuple(action_ids): self._dispatch_shortcuts(aids))
             self._shortcuts[key_low] = shortcut
 
-        # Update dynamic button/tooltip hints across all pages
         self.manual_page.apply_shortcut_hints(bindings)
         self.map_locations_page.apply_shortcut_hints(bindings)
         self.workshop_page.apply_shortcut_hints(bindings)
@@ -110,7 +187,6 @@ class MainWindow(QMainWindow):
         self.asset_browser_page.apply_shortcut_hints(bindings)
 
     def _dispatch_shortcuts(self, action_ids: tuple[str, ...]) -> None:
-        # Never fire shortcuts while recording a key sequence in Settings or when a modal dialog is open
         if isinstance(QApplication.focusWidget(), QKeySequenceEdit):
             return
         if QApplication.activeModalWidget() is not None:
@@ -221,12 +297,26 @@ class MainWindow(QMainWindow):
 
         return False
 
+    def setMicaEffectEnabled(self, isEnabled: bool) -> None:
+        """Disable Win11 DWM Mica so embedded QOpenGLWidget 3D previews never turn the backdrop solid black."""
+        self._isMicaEnabled = False
+        if hasattr(self, "setBackgroundColor"):
+            self.setBackgroundColor(self._normalBackgroundColor())
+
+    def _on_system_theme_changed(self) -> None:
+        if self.settings_page._theme.mode == "auto":
+            apply_theme(self.settings_page._theme)
+            self._on_theme_changed()
+
     def _on_theme_changed(self) -> None:
         self.workshop_page.refresh_theme()
         self.manual_page.refresh_theme()
         self.comparison_page.refresh_theme()
         self.map_locations_page.refresh_theme()
         self.asset_browser_page.refresh_theme()
+        self.update_popup.apply_theme_style()
+        self._updateBackgroundColor()
+        self.update()
 
     def _on_preview_or_paths_changed(self) -> None:
         self.manual_page.apply_preview_settings()
@@ -243,15 +333,65 @@ class MainWindow(QMainWindow):
         if self.manual_page.open_queue([item], root_label=str(english_dat.parent), queue_title="资产浏览器跳转"):
             self.tabs.setCurrentWidget(self.manual_page)
 
+    def _on_tab_changed(self, _index: int) -> None:
+        if self.tabs.currentWidget() is self.asset_browser_page:
+            self.asset_browser_page.refresh_open_detail_if_any()
+
+    def check_updates_on_startup(self) -> None:
+        if self._startup_update_runner.is_running:
+            return
+
+        def _work(_progress_cb, _cancel_check):
+            return check_latest_release(__version__)
+
+        def _done(info: UpdateInfo) -> None:
+            if not info.has_update:
+                return
+            self.settings_page.set_detected_update_hint(info)
+            ignored = str(self._settings.value("updates/ignored_version", "")).strip()
+            if ignored and ignored == info.latest_version:
+                return
+            self.update_popup.show_update(info)
+
+        # Silent on network/API failure during startup check
+        self._startup_update_runner.start(_work, on_finished=_done)
+
+    def _show_update_dialog(self, info: UpdateInfo) -> None:
+        dialog = UpdateDetailDialog(self, info, self._settings)
+        dialog.exec()
+
+    def _ignore_update_version(self, latest_version: str) -> None:
+        self._settings.setValue("updates/ignored_version", latest_version)
+        self._settings.sync()
+        self.show_toast(f"已忽略版本 v{latest_version} 的启动提醒", "info")
+
     def show_toast(self, message: str, tone: str = "info") -> None:
-        self.statusBar().showMessage(message, 5000)
-        if self.settings_page.toast_enabled():
-            self.toast.show_message(message, tone=tone)
+        if not self.settings_page.toast_enabled():
+            return
+        if not self.isVisible():
+            return
+        kwargs = dict(
+            title="",
+            content=message,
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.BOTTOM_RIGHT,
+            duration=2600,
+            parent=self,
+        )
+        if tone == "success":
+            InfoBar.success(**kwargs)
+        elif tone == "warning":
+            InfoBar.warning(**kwargs)
+        elif tone == "error":
+            InfoBar.error(**kwargs)
+        else:
+            InfoBar.info(**kwargs)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if hasattr(self, "toast"):
-            self.toast.reposition()
+        if hasattr(self, "update_popup"):
+            self.update_popup.reposition()
 
     def closeEvent(self, event) -> None:
         if not self.manual_page.persist_before_close():
@@ -260,6 +400,15 @@ class MainWindow(QMainWindow):
         if not self.map_locations_page.persist_before_close():
             event.ignore()
             return
+        if self._sys_theme_listener is not None:
+            try:
+                self._sys_theme_listener.terminate()
+                self._sys_theme_listener.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+            self._sys_theme_listener = None
+        self._startup_update_runner.stop_and_wait(1500)
+        self.settings_page.persist_before_close()
         self.workshop_page.persist_before_close()
         self.comparison_page.persist_before_close()
         self.asset_browser_page.persist_before_close()

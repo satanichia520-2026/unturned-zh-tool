@@ -1,11 +1,11 @@
-"""Dynamic Light/Dark/Accent theme engine, lively widgets, and responsive FlowLayout."""
+"""Windows 11 Fluent Design theme engine (PySide6-Fluent-Widgets) with crisp 4-layer elevation."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, QRect, QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QPainter, QPen
+from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -16,14 +16,34 @@ from PySide6.QtWidgets import (
     QStyle,
     QWidget,
 )
+from qfluentwidgets import (
+    FluentIconBase,
+    PrimaryPushButton,
+    PushButton,
+    SettingCard,
+    SimpleCardWidget,
+    SmoothMode,
+    Theme,
+    TransparentPushButton,
+    isDarkTheme,
+    setTheme,
+    setThemeColor,
+)
 
+
+# Default Windows 11 system accent blue + curated FluentThemeColor presets
+DEFAULT_ACCENT = "#0078d4"
 
 ACCENT_PRESETS: tuple[tuple[str, str], ...] = (
-    ("经典海蓝", "#2563eb"),
-    ("翡翠森绿", "#059669"),
-    ("星辰靛紫", "#6366f1"),
-    ("琥珀暖橙", "#d97706"),
-    ("珊瑚玫红", "#e11d48"),
+    ("Win11 蓝", "#0078d4"),
+    ("海洋青", "#0099bc"),
+    ("薄荷绿", "#00b294"),
+    ("森林绿", "#10893e"),
+    ("星云紫", "#6b69d6"),
+    ("鸢尾紫", "#8764b8"),
+    ("暖琥珀", "#ca5010"),
+    ("珊瑚红", "#e74856"),
+    ("钛灰蓝", "#515c6b"),
 )
 
 FONT_SIZE_CHOICES: tuple[tuple[str, int], ...] = (
@@ -35,21 +55,21 @@ FONT_SIZE_CHOICES: tuple[tuple[str, int], ...] = (
 
 @dataclass(frozen=True, slots=True)
 class ThemeConfig:
-    mode: str = "light"  # "light" | "dark"
-    accent: str = "#2563eb"
+    mode: str = "auto"  # "auto" | "light" | "dark"
+    accent: str = DEFAULT_ACCENT
     font_size: int = 13
 
     def normalized(self) -> "ThemeConfig":
-        mode = "dark" if self.mode == "dark" else "light"
+        mode = self.mode if self.mode in ("auto", "light", "dark") else "auto"
         color = QColor(self.accent)
-        accent = color.name() if color.isValid() else "#2563eb"
+        accent = color.name() if color.isValid() else DEFAULT_ACCENT
         font_size = self.font_size if self.font_size in (12, 13, 14) else 13
         return ThemeConfig(mode=mode, accent=accent, font_size=font_size)
 
 
 @dataclass(frozen=True, slots=True)
 class ThemePalette:
-    mode: str
+    mode: str  # resolved "light" | "dark"
     accent: str
     tint_success: str
     tint_warning: str
@@ -75,14 +95,23 @@ def _blend(base_hex: str, overlay_hex: str, ratio: float) -> str:
     return QColor(r, g, b).name()
 
 
-def _shade(hex_color: str, factor: int) -> str:
-    c = QColor(hex_color)
-    return (c.darker(factor) if factor >= 100 else c.lighter(int(10000 / max(factor, 1)))).name()
+def resolve_effective_mode(mode: str) -> str:
+    """Resolve 'auto' to the active Windows light/dark theme via qfluentwidgets."""
+    if mode == "dark":
+        return "dark"
+    if mode == "light":
+        return "light"
+    return "dark" if isDarkTheme() else "light"
+
+
+def is_dark_mode() -> bool:
+    return resolve_effective_mode(_ACTIVE_CONFIG.mode) == "dark"
 
 
 def make_palette(config: ThemeConfig) -> ThemePalette:
     cfg = config.normalized()
-    if cfg.mode == "dark":
+    effective = resolve_effective_mode(cfg.mode)
+    if effective == "dark":
         return ThemePalette(
             mode="dark",
             accent=cfg.accent,
@@ -90,14 +119,14 @@ def make_palette(config: ThemeConfig) -> ThemePalette:
             tint_warning="#452707",
             tint_orange="#4c1d0b",
             tint_danger="#4c1118",
-            tint_info=_blend("#1e293b", cfg.accent, 0.34),
-            tint_muted="#263348",
+            tint_info=_blend("#242428", cfg.accent, 0.34),
+            tint_muted="#2e2e33",
             bar_success="#22c55e",
             bar_warning="#f59e0b",
             bar_orange="#fb923c",
             bar_danger="#f87171",
-            bar_track="#334155",
-            bar_text="#cbd5e1",
+            bar_track="#3a3a40",
+            bar_text="#d4d4d8",
         )
     return ThemePalette(
         mode="light",
@@ -106,13 +135,13 @@ def make_palette(config: ThemeConfig) -> ThemePalette:
         tint_warning="#fef3c7",
         tint_orange="#ffedd5",
         tint_danger="#fee2e2",
-        tint_info=_blend("#ffffff", cfg.accent, 0.16),
-        tint_muted="#f1f5f9",
+        tint_info=_blend("#ffffff", cfg.accent, 0.14),
+        tint_muted="#eef2f7",
         bar_success="#16a34a",
         bar_warning="#f59e0b",
         bar_orange="#fb923c",
         bar_danger="#ef4444",
-        bar_track="#e2e8f0",
+        bar_track="#dce3ec",
         bar_text="#334155",
     )
 
@@ -145,81 +174,69 @@ def theme_brush(kind: str) -> QBrush:
 
 
 def build_stylesheet(config: ThemeConfig) -> str:
+    """Crisp 4-layer Win11 Fluent supplemental QSS complementing PySide6-Fluent-Widgets."""
     cfg = config.normalized()
-    is_dark = cfg.mode == "dark"
+    is_dark = resolve_effective_mode(cfg.mode) == "dark"
     accent = cfg.accent
-    accent_hover = _shade(accent, 114) if not is_dark else _blend(accent, "#ffffff", 0.14)
-    accent_pressed = _shade(accent, 128) if not is_dark else _shade(accent, 115)
-    accent_text = "#ffffff"
 
     if is_dark:
-        canvas = "#0f172a"
-        pane_bg = "#131c31"
-        card_bg = "#1e293b"
-        card_border = "#334155"
-        card_bottom = "#090f1d"
-        input_bg = "#0f172a"
-        readonly_bg = "#162033"
-        alt_row = "#172033"
-        header_bg = "#172338"
-        text = "#e2e8f0"
-        title_text = "#f8fafc"
-        muted = "#94a3b8"
-        border = "#334155"
-        border_hover = "#475569"
-        btn_bg = "#253349"
-        btn_hover = "#2f405c"
-        btn_pressed = "#1e293b"
-        subtle_bg = "#182234"
-        subtle_hover = "#24324a"
-        pill_bg = "#172235"
-        danger_bg = "#3b1319"
-        danger_hover = "#521a23"
+        dialog_bg = "#202024"
+        canvas_bg = "#202024"
+        canvas_border = "#32323a"
+        card_bg = "#2b2b30"
+        card_border = "#3e3e46"
+        view_border = "#42424c"
+        header_bg = "#242429"
+        text = "#f3f4f6"
+        title_text = "#ffffff"
+        muted = "#a1a1aa"
+        pill_bg = "#26262b"
+        banner_bg = _blend("#26262b", accent, 0.18)
+        banner_border = _blend("#3e3e46", accent, 0.48)
+        review_bg = "#332813"
+        review_border = "#925e10"
+        danger_bg = "#3b171b"
+        danger_hover = "#4c1d24"
         danger_border = "#991b1b"
         danger_text = "#fca5a5"
-        banner_bg = _blend("#1e293b", accent, 0.22)
-        banner_border = _blend("#334155", accent, 0.55)
-        review_bg = "#2e2412"
-        review_border = "#854d0e"
-        hover_row = _blend("#1e293b", accent, 0.16)
-        sel_row = _blend("#1e293b", accent, 0.34)
-        tab_hover = "#1e293b"
-        scroll_handle = "#475569"
-        scroll_hover = "#64748b"
+        tab_bg = "#242429"
+        tab_hover = "#303038"
+        input_bg = "#1b1b1f"
+        readonly_bg = "#232328"
+        sel_bg = _blend("#2b2b30", accent, 0.34)
+        splitter_bg = "#3a3a44"
+        subtle_bg = "#323238"
+        subtle_hover = "#3b3b44"
+        subtle_border = "#45454f"
     else:
-        canvas = "#eaf0f7"
-        pane_bg = "#f5f8fc"
+        dialog_bg = "#f4f6fa"
+        canvas_bg = "#f4f6fa"
+        canvas_border = "#d0d8e4"
         card_bg = "#ffffff"
-        card_border = "#d9e2ec"
-        card_bottom = "#c7d3e3"
-        input_bg = "#ffffff"
-        readonly_bg = "#f8fafc"
-        alt_row = "#f8fafc"
-        header_bg = "#eef3f9"
+        card_border = "#cfd8e3"
+        view_border = "#c7d2e0"
+        header_bg = "#eef2f7"
         text = "#1e293b"
         title_text = "#0f172a"
-        muted = "#64748b"
-        border = "#cbd5e1"
-        border_hover = "#94a3b8"
-        btn_bg = "#ffffff"
-        btn_hover = "#f8fafc"
-        btn_pressed = "#e2e8f0"
-        subtle_bg = "#f4f7fb"
-        subtle_hover = "#e8eff8"
-        pill_bg = "#eef4fb"
+        muted = "#5c6b7f"
+        pill_bg = "#edf2f8"
+        banner_bg = _blend("#ffffff", accent, 0.08)
+        banner_border = _blend("#cfd8e3", accent, 0.42)
+        review_bg = "#fffbeb"
+        review_border = "#f5d061"
         danger_bg = "#fff1f2"
         danger_hover = "#ffe4e6"
         danger_border = "#fca5a5"
         danger_text = "#dc2626"
-        banner_bg = _blend("#ffffff", accent, 0.10)
-        banner_border = _blend("#ffffff", accent, 0.36)
-        review_bg = "#fffbeb"
-        review_border = "#f5d061"
-        hover_row = _blend("#ffffff", accent, 0.08)
-        sel_row = _blend("#ffffff", accent, 0.18)
-        tab_hover = "#dde6f2"
-        scroll_handle = "#cbd5e1"
-        scroll_hover = "#94a3b8"
+        tab_bg = "#f8fafc"
+        tab_hover = "#eaeff6"
+        input_bg = "#ffffff"
+        readonly_bg = "#f6f8fb"
+        sel_bg = _blend("#ffffff", accent, 0.18)
+        splitter_bg = "#cbd5e1"
+        subtle_bg = "#f1f5f9"
+        subtle_hover = "#e5ecf5"
+        subtle_border = "#cfd8e3"
 
     fs = cfg.font_size
     fs_small = max(11, fs - 1)
@@ -227,59 +244,73 @@ def build_stylesheet(config: ThemeConfig) -> str:
     fs_hero = fs + 5
 
     return f"""
-QWidget {{
-    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
-    font-size: {fs}px;
+QDialog {{
+    background: {dialog_bg};
     color: {text};
 }}
 
-QMainWindow, QDialog {{
-    background: {canvas};
+StackedWidget {{
+    background: {canvas_bg};
+    border-top: 1px solid {canvas_border};
+    border-left: 1px solid {canvas_border};
+    border-top-left-radius: 10px;
 }}
 
-QStatusBar {{
-    background: {card_bg};
-    border-top: 1px solid {card_border};
-    color: {muted};
-    padding: 4px 12px;
-    font-size: {fs_small}px;
-}}
-
-QTabWidget::pane {{
-    border: 1px solid {card_border};
-    border-radius: 10px;
-    background: {pane_bg};
-    top: -1px;
-}}
-
-QTabBar::tab {{
+QLabel {{
+    color: {text};
     background: transparent;
-    color: {muted};
-    padding: 9px 20px;
-    margin-right: 4px;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
-    font-weight: 500;
 }}
 
-QTabBar::tab:hover {{
-    background: {tab_hover};
+QLabel#sectionTitle {{
+    font-size: {fs_title}px;
+    font-weight: 700;
     color: {title_text};
 }}
 
-QTabBar::tab:selected {{
-    background: {card_bg};
-    color: {accent};
-    border: 1px solid {card_border};
-    border-bottom: 3px solid {accent};
+QLabel#heroTitle {{
+    font-size: {fs_hero}px;
     font-weight: 700;
+    color: {title_text};
+}}
+
+QLabel#settingsGroupTitle {{
+    font-size: {fs_hero}px;
+    font-weight: 700;
+    color: {title_text};
+    padding: 2px 2px 4px 2px;
+}}
+
+QLabel#mutedHint {{
+    color: {muted};
+    font-size: {fs_small}px;
+}}
+
+QLabel#loadingText {{
+    color: {title_text};
+    font-weight: 600;
+}}
+
+QLabel#statusPill {{
+    background: {pill_bg};
+    border: 1px solid {card_border};
+    border-radius: 7px;
+    padding: 6px 12px;
+    color: {text};
+}}
+
+QLabel#accentBadge {{
+    background: {accent};
+    color: #ffffff;
+    border-radius: 10px;
+    padding: 2px 10px;
+    font-size: {fs_small}px;
+    font-weight: 600;
 }}
 
 QFrame#card {{
     background: {card_bg};
     border: 1px solid {card_border};
-    border-bottom: 2px solid {card_bottom};
-    border-radius: 9px;
+    border-radius: 10px;
 }}
 
 QFrame#bannerCard {{
@@ -309,42 +340,38 @@ QWidget#loadingBanner {{
     border-radius: 8px;
 }}
 
-QLabel#loadingText {{
-    color: {title_text};
-    font-weight: 600;
+PushButton[variant="danger"], QPushButton[variant="danger"] {{
+    background: {danger_bg};
+    color: {danger_text};
+    border: 1px solid {danger_border};
+    border-radius: 6px;
 }}
 
-QLabel#sectionTitle {{
-    font-size: {fs_title}px;
-    font-weight: 700;
-    color: {title_text};
+PushButton[variant="danger"]:hover, QPushButton[variant="danger"]:hover {{
+    background: {danger_hover};
+    border-color: {danger_text};
 }}
 
-QLabel#heroTitle {{
-    font-size: {fs_hero}px;
-    font-weight: 700;
-    color: {title_text};
+PushButton[variant="subtle"] {{
+    background: {subtle_bg};
+    border: 1px solid {subtle_border};
+    border-radius: 6px;
 }}
 
-QLabel#mutedHint {{
-    color: {muted};
-    font-size: {fs_small}px;
+PushButton[variant="subtle"]:hover {{
+    background: {subtle_hover};
+    border-color: {accent};
 }}
 
-QLabel#statusPill {{
-    background: {pill_bg};
-    border: 1px solid {card_border};
-    border-radius: 7px;
-    padding: 6px 12px;
-    color: {text};
+TableWidget, TreeWidget, TableView, QListView {{
+    border: 1px solid {view_border};
+    border-radius: 8px;
 }}
 
-QLabel#accentBadge {{
-    background: {accent};
-    color: {accent_text};
-    border-radius: 10px;
-    padding: 2px 10px;
-    font-size: {fs_small}px;
+QHeaderView::section {{
+    background: {header_bg};
+    border-bottom: 1px solid {view_border};
+    border-right: 1px solid {card_border};
     font-weight: 600;
 }}
 
@@ -364,193 +391,65 @@ QGroupBox::title {{
     padding: 0 6px;
 }}
 
-QPushButton {{
-    background: {btn_bg};
-    color: {text};
-    border: 1px solid {border};
-    border-radius: 7px;
-    padding: 6px 14px;
-    min-height: 20px;
+QTabWidget::pane {{
+    border: 1px solid {card_border};
+    border-radius: 8px;
+    background: {tab_bg};
+    top: -1px;
+}}
+
+QTabBar::tab {{
+    background: transparent;
+    color: {muted};
+    padding: 7px 16px;
+    margin-right: 4px;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
     font-weight: 500;
 }}
 
-QPushButton:hover {{
-    background: {btn_hover};
-    border-color: {accent};
+QTabBar::tab:hover {{
+    background: {tab_hover};
+    color: {title_text};
 }}
 
-QPushButton:pressed {{
-    background: {btn_pressed};
-}}
-
-QPushButton:disabled {{
-    background: {subtle_bg};
-    color: {muted};
-    border-color: {card_border};
-}}
-
-QPushButton[variant="primary"] {{
-    background: {accent};
-    color: {accent_text};
-    border: 1px solid {accent};
-    font-weight: 600;
-}}
-
-QPushButton[variant="primary"]:hover {{
-    background: {accent_hover};
-    border-color: {accent_hover};
-}}
-
-QPushButton[variant="primary"]:pressed {{
-    background: {accent_pressed};
-}}
-
-QPushButton[variant="primary"]:disabled {{
-    background: {subtle_bg};
-    color: {muted};
-    border-color: {card_border};
-}}
-
-QPushButton[variant="danger"] {{
-    background: {danger_bg};
-    color: {danger_text};
-    border: 1px solid {danger_border};
-}}
-
-QPushButton[variant="danger"]:hover {{
-    background: {danger_hover};
-    border-color: {danger_text};
-}}
-
-QPushButton[variant="subtle"] {{
-    background: {subtle_bg};
-    color: {text};
-    border: 1px solid {card_border};
-    padding: 5px 11px;
-}}
-
-QPushButton[variant="subtle"]:hover {{
-    background: {subtle_hover};
-    border-color: {border_hover};
-}}
-
-QToolButton {{
-    background: transparent;
-    border: none;
-    color: {text};
-    font-weight: 600;
-    padding: 3px 6px;
-}}
-
-QToolButton:hover {{
+QTabBar::tab:selected {{
+    background: {card_bg};
     color: {accent};
+    border: 1px solid {card_border};
+    border-bottom: 2px solid {accent};
+    font-weight: 600;
 }}
 
-QLineEdit, QComboBox, QPlainTextEdit {{
+QPlainTextEdit, QTextBrowser {{
     background: {input_bg};
     color: {text};
-    border: 1px solid {border};
-    border-radius: 7px;
-    padding: 5px 9px;
-    selection-background-color: {sel_row};
+    border: 1px solid {view_border};
+    border-radius: 6px;
+    padding: 6px 8px;
+    selection-background-color: {sel_bg};
     selection-color: {title_text};
-}}
-
-QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {{
-    border: 2px solid {accent};
-    padding: 4px 8px;
 }}
 
 QPlainTextEdit[readOnly="true"] {{
     background: {readonly_bg};
-    color: {text};
-}}
-
-QComboBox::drop-down {{
-    border: none;
-    width: 24px;
-}}
-
-QComboBox QAbstractItemView {{
-    background: {card_bg};
-    color: {text};
-    border: 1px solid {border};
-    selection-background-color: {sel_row};
-    selection-color: {title_text};
-}}
-
-QCheckBox, QRadioButton {{
-    spacing: 7px;
-    color: {text};
-}}
-
-QProgressBar {{
-    background: {subtle_bg};
-    border: 1px solid {card_border};
-    border-radius: 8px;
-    text-align: center;
-    color: {title_text};
-    font-size: {fs_small}px;
-    font-weight: 600;
-}}
-
-QProgressBar::chunk {{
-    background: {accent};
-    border-radius: 7px;
-}}
-
-QTableWidget, QTreeWidget {{
-    background: {card_bg};
-    alternate-background-color: {alt_row};
-    color: {text};
-    border: 1px solid {card_border};
-    border-radius: 7px;
-    gridline-color: {card_border};
-    selection-background-color: {sel_row};
-    selection-color: {title_text};
-    outline: 0;
-}}
-
-QTableWidget::item, QTreeWidget::item {{
-    padding: 5px 7px;
-}}
-
-QTableWidget::item:hover, QTreeWidget::item:hover {{
-    background: {hover_row};
-}}
-
-QTableWidget::item:selected, QTreeWidget::item:selected {{
-    background: {sel_row};
-    color: {title_text};
-}}
-
-QHeaderView::section {{
-    background: {header_bg};
-    color: {title_text};
-    border: none;
-    border-bottom: 1px solid {border};
-    border-right: 1px solid {card_border};
-    padding: 6px 8px;
-    font-weight: 600;
 }}
 
 QSplitter::handle {{
-    background: {card_border};
-    border-radius: 2px;
+    background: transparent;
 }}
 
 QSplitter::handle:horizontal {{
-    width: 5px;
-    margin: 4px 2px;
+    width: 6px;
 }}
 
 QSplitter::handle:vertical {{
-    height: 5px;
-    margin: 2px 4px;
+    height: 6px;
 }}
 
 QSplitter::handle:hover {{
     background: {accent};
+    border-radius: 2px;
 }}
 
 QScrollArea {{
@@ -558,59 +457,16 @@ QScrollArea {{
     background: transparent;
 }}
 
-QScrollBar:vertical {{
+QScrollArea > QWidget > QWidget {{
     background: transparent;
-    width: 9px;
-    margin: 2px;
 }}
 
-QScrollBar::handle:vertical {{
-    background: {scroll_handle};
-    border-radius: 4px;
-    min-height: 28px;
-}}
-
-QScrollBar::handle:vertical:hover {{
-    background: {scroll_hover};
-}}
-
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
-    height: 0px;
-    width: 0px;
-}}
-
-QScrollBar:horizontal {{
-    background: transparent;
-    height: 9px;
-    margin: 2px;
-}}
-
-QScrollBar::handle:horizontal {{
-    background: {scroll_handle};
-    border-radius: 4px;
-    min-width: 28px;
-}}
-
-QScrollBar::handle:horizontal:hover {{
-    background: {scroll_hover};
-}}
-
-QFrame#toastBanner {{
-    background: {card_bg};
-    border: 1px solid {accent};
-    border-left: 4px solid {accent};
-    border-radius: 8px;
-}}
-
-QFrame#toastBanner[tone="success"] {{
-    border-color: #16a34a;
-    border-left: 4px solid #16a34a;
-}}
-
-QFrame#toastBanner[tone="warning"] {{
-    border-color: #d97706;
-    border-left: 4px solid #d97706;
+QKeySequenceEdit {{
+    background: {input_bg};
+    color: {text};
+    border: 1px solid {view_border};
+    border-radius: 6px;
+    padding: 4px 8px;
 }}
 """
 
@@ -619,8 +475,8 @@ APP_STYLESHEET = build_stylesheet(_ACTIVE_CONFIG)
 
 
 def load_theme_config(settings: QSettings) -> ThemeConfig:
-    mode = str(settings.value("theme/mode", "light"))
-    accent = str(settings.value("theme/accent", "#2563eb"))
+    mode = str(settings.value("theme/mode", "auto"))
+    accent = str(settings.value("theme/accent", DEFAULT_ACCENT))
     try:
         font_size = int(settings.value("theme/font_size", 13))
     except (TypeError, ValueError):
@@ -640,18 +496,81 @@ def apply_theme(config: ThemeConfig) -> ThemePalette:
     global _ACTIVE_CONFIG, _ACTIVE_PALETTE
     cfg = config.normalized()
     _ACTIVE_CONFIG = cfg
+
+    if cfg.mode == "dark":
+        setTheme(Theme.DARK)
+    elif cfg.mode == "light":
+        setTheme(Theme.LIGHT)
+    else:
+        setTheme(Theme.AUTO)
+
+    setThemeColor(cfg.accent)
     _ACTIVE_PALETTE = make_palette(cfg)
+
     app = QApplication.instance()
     if app is not None:
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(cfg.font_size)
+        app.setFont(font)
         app.setStyleSheet(build_stylesheet(cfg))
     return _ACTIVE_PALETTE
 
 
-def make_button(label: str, handler, *, variant: str | None = None, tooltip: str = "") -> QPushButton:
-    button = QPushButton(label)
+class FluentCard(SimpleCardWidget):
+    """Crisp Win11 elevated card with unmistakable border definition in both Light & Dark themes."""
+
+    def __init__(self, parent: QWidget | None = None, *, radius: int = 10) -> None:
+        super().__init__(parent)
+        self.setBorderRadius(radius)
+
+    def paintEvent(self, _e) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = self.borderRadius
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        if isDarkTheme():
+            painter.setBrush(QColor("#2b2b30"))
+            painter.setPen(QPen(QColor("#40404a"), 1.0))
+        else:
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#cfd8e3"), 1.0))
+        painter.drawRoundedRect(rect, r, r)
+
+
+class FluentSettingCard(SettingCard):
+    """Native SettingCard with crisp elevation border matching FluentCard."""
+
+    def paintEvent(self, _e) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        if isDarkTheme():
+            painter.setBrush(QColor("#2b2b30"))
+            painter.setPen(QPen(QColor("#40404a"), 1.0))
+        else:
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#cfd8e3"), 1.0))
+        painter.drawRoundedRect(rect, 8, 8)
+
+
+def make_button(
+    label: str,
+    handler,
+    *,
+    variant: str | None = None,
+    icon: FluentIconBase | None = None,
+    tooltip: str = "",
+) -> QPushButton:
+    """Create a native PySide6-Fluent-Widgets button with clear boundaries in both Light & Dark themes."""
+    if variant == "primary":
+        button: QPushButton = PrimaryPushButton(icon, label) if icon is not None else PrimaryPushButton(label)
+    elif variant == "ghost":
+        button = TransparentPushButton(icon, label) if icon is not None else TransparentPushButton(label)
+    else:
+        button = PushButton(icon, label) if icon is not None else PushButton(label)
+        if variant:
+            button.setProperty("variant", variant)
     button.setCursor(Qt.CursorShape.PointingHandCursor)
-    if variant:
-        button.setProperty("variant", variant)
     if tooltip:
         button.setToolTip(tooltip)
     button.clicked.connect(handler)
@@ -659,10 +578,26 @@ def make_button(label: str, handler, *, variant: str | None = None, tooltip: str
 
 
 def make_card(object_name: str = "card") -> QFrame:
+    """Create a crisp Win11 FluentCard for standard panels or a themed QFrame for semantic banners."""
+    if object_name == "card":
+        return FluentCard(radius=10)
     frame = QFrame()
     frame.setObjectName(object_name)
     frame.setFrameShape(QFrame.Shape.StyledPanel)
     return frame
+
+
+def disable_smooth_scroll(widget: QWidget) -> None:
+    """Keep sleek Fluent overlay scrollbars while restoring instant native mouse-wheel response."""
+    delegate = getattr(widget, "scrollDelegate", None) or getattr(widget, "delegate", None)
+    if delegate is None:
+        return
+    if hasattr(delegate, "useAni"):
+        delegate.useAni = False
+    for attr in ("verticalSmoothScroll", "horizonSmoothScroll"):
+        scroller = getattr(delegate, attr, None)
+        if scroller is not None and hasattr(scroller, "setSmoothMode"):
+            scroller.setSmoothMode(SmoothMode.NO_SMOOTH)
 
 
 class SegmentedProgressBar(QWidget):
@@ -740,7 +675,7 @@ class SegmentedProgressBar(QWidget):
 
 
 class ToastBanner(QFrame):
-    """Non-blocking auto-hiding toast banner anchored inside the main window."""
+    """Legacy fallback toast banner (MainWindow now uses Fluent InfoBar)."""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
