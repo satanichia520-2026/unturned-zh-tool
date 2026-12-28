@@ -30,7 +30,9 @@ from qfluentwidgets import (
 
 from .async_worker import BackgroundTaskRunner, LoadingBanner
 from .core.comparison import Change, FileDifference, compare_files, compare_folders
+from .core.diagnostics import consume_last_background_traceback
 from .core.key_comparison import KeyChange, compare_keys
+from .error_dialog import show_error_dialog
 from .core.migration import (
     ComparisonInspection,
     RecommendedAction,
@@ -167,7 +169,7 @@ class ComparisonPage(QWidget):
         disable_smooth_scroll(self.results)
         self.results.setHeaderLabels(("选择", "状态", "相对路径", "旧版中文", "新版中文", "变更键", "建议操作"))
         self.results.setRootIsDecorated(False)
-        self.results.setAlternatingRowColors(True)
+        self.results.setAlternatingRowColors(False)
         res_header = self.results.header()
         res_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.results.setColumnWidth(0, 52)
@@ -200,7 +202,7 @@ class ComparisonPage(QWidget):
         self.keys.setBorderRadius(8)
         self.keys.setHeaderLabels(("英文变化", "审核提示", "键", "旧版英文", "新版英文", "旧版中文", "新版中文"))
         self.keys.setRootIsDecorated(False)
-        self.keys.setAlternatingRowColors(True)
+        self.keys.setAlternatingRowColors(False)
 
         keys_card = make_card()
         keys_layout = QVBoxLayout(keys_card)
@@ -343,7 +345,14 @@ class ComparisonPage(QWidget):
         def _fail(message: str) -> None:
             self.loading_banner.finish()
             self._set_busy(False)
-            QMessageBox.warning(self, "无法对照", message)
+            show_error_dialog(
+                self,
+                "版本对照失败",
+                message,
+                context={"旧版路径": str(old), "新版路径": str(new), "对照模式": self.mode.currentText()},
+                tb_text=consume_last_background_traceback(),
+                area="Comparison",
+            )
 
         def _cancelled() -> None:
             self.loading_banner.finish()

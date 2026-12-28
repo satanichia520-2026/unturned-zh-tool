@@ -20,12 +20,20 @@ from unturned_translator.core.excel import (
     write_xlsx,
 )
 from unturned_translator.core.export import preview_save, save_schinese
+from unturned_translator.core.json_io import (
+    JSON_FORMAT_VERSION,
+    apply_json_import,
+    export_entries_to_json,
+    plan_json_import,
+)
 from unturned_translator.core.map_locations import (
     LocationCategory,
     MapNodeFileInfo,
+    export_map_locations_to_json,
     export_map_locations_to_xlsx,
     find_map_node_files,
     load_map_locations,
+    read_map_locations_from_json,
     read_map_locations_from_xlsx,
     save_map_locations,
 )
@@ -1036,6 +1044,187 @@ class CoreFeatureTests(unittest.TestCase):
             self.assertEqual(doc.main_count, 2)
             self.assertEqual([n.name for n in doc.nodes], ["Lamia", "Kamena Vourla Beach"])
             self.assertEqual(doc.nodes[1].dat_key, "Kamena_Vourla_Beach")
+
+    def test_required_tokens_allows_prose_angle_brackets_and_reports_exact_tag_diff(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            english = root / "English.dat"
+            english.write_text(
+                "Interactability_Text_Line_1 Status: <REDACTED> by <color=#FF69B4>Command</color> at <location> ({0}).\n",
+                encoding="utf-8",
+            )
+            # Translating <REDACTED> -> 【已涂黑】 or <已涂黑>, using lowercase hex color, and adding <br> must succeed
+            ok_preview = preview_save(
+                english,
+                {
+                    "interactability_text_line_1": "状态：【已涂黑】，由 <color=#ff69b4>指挥部</color> 于 <location> 发布（{0}）。<br><备注>",
+                },
+            )
+            self.assertEqual(ok_preview.translated_keys, 1)
+
+            # Dropping a genuine tag (<location>) still raises a clear plain-text diff showing exact tags
+            with self.assertRaises(ValueError) as ctx:
+                preview_save(
+                    english,
+                    {"interactability_text_line_1": "状态：<color=#FF69B4>指挥部</color>（{0}）。"},
+                )
+            msg = str(ctx.exception)
+            self.assertIn("Interactability_Text_Line_1", msg)
+            self.assertIn("<location>", msg)
+            self.assertIn("英文原文包含", msg)
+            self.assertIn("当前译文包含", msg)
+
+    def test_grouped_json_split_export_tolerant_ai_import_and_map_location_json(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ws = root / "mod"
+            (ws / "Items" / "Gun").mkdir(parents=True)
+            (ws / "Items" / "Food").mkdir(parents=True)
+            (ws / "NPCs" / "Talk").mkdir(parents=True)
+
+            (ws / "Items" / "Gun" / "Gun.dat").write_text("ID 5000\nType Gun\n", encoding="utf-8")
+            (ws / "Items" / "Gun" / "English.dat").write_text(
+                "Name Ranger {0}\nDescription <color=rare>Good</color> rifle.\n",
+                encoding="utf-8",
+            )
+            (ws / "Items" / "Food" / "English.dat").write_text("Name Apple\nDescription Fresh.\n", encoding="utf-8")
+            (ws / "Items" / "Food" / "Schinese.dat").write_text("Name 苹果\nDescription 新鲜。\n", encoding="utf-8")
+            (ws / "NPCs" / "Talk" / "English.dat").write_text(
+                "Message_0 Hello <name_char>!\nResponse_0 Hi!\n",
+                encoding="utf-8",
+            )
+
+            entries = scan_workshop_entries(ws)
+            # Split with max 2 entries/part -> 3 files (2 entries each) must split cleanly into 3 parts, never splitting a file
+            res = export_entries_to_json(
+                entries,
+                root / "out.json",
+                row_filter="all",
+                include_rules=True,
+                include_item_id=True,
+                split_max_entries=2,
+            )
+            self.assertEqual(res.file_count, 3)
+            self.assertEqual(res.entry_count, 6)
+            self.assertEqual(len(res.output_paths), 3)
+
+            part1 = json.loads(res.output_paths[0].read_text(encoding="utf-8"))
+            self.assertEqual(part1["format"], JSON_FORMAT_VERSION)
+            self.assertIn("ai_instructions", part1)
+            self.assertIn("strict_rules", part1["ai_instructions"])
+            self.assertEqual(part1["part"]["total"], 3)
+
+            # Simulate AI translating all 3 parts, including markdown ```json fence + trailing comma on part 1,
+            # a real newline error on one entry, and a tag mismatch on another
+            p_gun = next(p for p in res.output_paths if "Gun" in p.read_text(encoding="utf-8"))
+            p_npc = next(p for p in res.output_paths if "Talk" in p.read_text(encoding="utf-8"))
+            p_food = next(p for p in res.output_paths if "Food" in p.read_text(encoding="utf-8"))
+
+            d_gun = json.loads(p_gun.read_text(encoding="utf-8"))
+            self.assertEqual(d_gun["files"][0]["item_id"], "5000")
+            d_gun["files"][0]["entries"]["Name"]["zh"] = "俄制步枪 {0}"
+            d_gun["files"][0]["entries"]["Description"]["zh"] = "<color=rare>优质</color>步枪。<br>精准可靠。"
+            # Wrap in ```json fence and add a trailing comma to test AI tolerance
+            fenced = "```json\n" + json.dumps(d_gun, ensure_ascii=False, indent=2).replace('"精准可靠。"', '"精准可靠。"') + "\n```"
+            p_gun.write_text(fenced.replace('"\n    }\n  ]\n}', '",\n    }\n  ]\n}'), encoding="utf-8")
+
+            d_npc = json.loads(p_npc.read_text(encoding="utf-8"))
+            d_npc["files"][0]["entries"]["Message_0"]["zh"] = "你好 <name_char>！"
+            d_npc["files"][0]["entries"]["Response_0"]["zh"] = "第一行\n第二行"  # real newline -> flagged error
+            p_npc.write_text(json.dumps(d_npc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            d_food = json.loads(p_food.read_text(encoding="utf-8"))
+            d_food["files"][0]["entries"]["Name"]["zh"] = "红苹果"
+            p_food.write_text(json.dumps(d_food, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # Import all 3 parts at once with overwrite=False -> Food unchanged, Gun updated, NPC Message_0 updated + Response_0 error
+            plan = plan_json_import(ws, list(res.output_paths), overwrite_existing_values=False)
+            self.assertEqual(len(plan.errors), 1)
+            self.assertIn("真实换行", plan.errors[0])
+            self.assertEqual(len(plan.file_plans), 2)  # Gun + NPC
+
+            written, failed = apply_json_import(plan)
+            self.assertEqual((written, failed), (2, []))
+            self.assertEqual(read_dat(ws / "Items" / "Gun" / "Schinese.dat").by_key()["name"].value, "俄制步枪 {0}")
+            self.assertEqual(read_dat(ws / "Items" / "Food" / "Schinese.dat").by_key()["name"].value, "苹果")
+            self.assertEqual(read_dat(ws / "NPCs" / "Talk" / "Schinese.dat").by_key()["message_0"].value, "你好 <name_char>！")
+
+            # Map locations JSON roundtrip with markdown fence tolerance
+            map_dir = root / "SampleMap"
+            map_dir.mkdir()
+            (map_dir / "Level.dat").write_bytes(bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0]))
+            (map_dir / "Level.hierarchy").write_text(
+                '"Available_Instance_ID" "10"\r\n'
+                '"Items"\r\n[\r\n\t{\r\n'
+                '\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\r\n'
+                '\t\t"Instance_ID" "1"\r\n'
+                '\t\t"Item"\r\n\t\t{\r\n'
+                '\t\t\t"Position"\r\n\t\t\t{\r\n'
+                '\t\t\t\t"X" "100.0"\r\n\t\t\t\t"Y" "20.0"\r\n\t\t\t\t"Z" "-200.0"\r\n'
+                '\t\t\t}\r\n'
+                '\t\t\t"LocationName" "Redgrove Airfield"\r\n'
+                '\t\t\t"IsVisibleOnMap" "true"\r\n'
+                '\t\t}\r\n\t}\r\n]\r\n',
+                encoding="utf-8",
+            )
+            doc = load_map_locations(map_dir)
+            cnt, loc_json = export_map_locations_to_json(doc, root / "locs.json")
+            self.assertEqual(cnt, 1)
+            loc_payload = json.loads(loc_json.read_text(encoding="utf-8"))
+            self.assertIn("ai_instructions", loc_payload)
+            loc_payload["locations"][0]["zh"] = "红林机场"
+            loc_json.write_text("```json\n" + json.dumps(loc_payload, ensure_ascii=False, indent=2) + "\n```", encoding="utf-8")
+            parsed_locs = read_map_locations_from_json(loc_json)
+            self.assertEqual(parsed_locs, {"Redgrove_Airfield": "红林机场"})
+
+    def test_diagnostics_report_sanitization_hints_and_duplicate_key_line_numbers(self):
+        from unturned_translator.core.diagnostics import (
+            build_diagnostic_report,
+            export_diagnostic_log,
+            log_error,
+            sanitize_paths_for_report,
+            suggest_troubleshooting_hint,
+        )
+
+        # Duplicate keys include exact line numbers
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            en = root / "English.dat"
+            en.write_text("Name First\nDescription Text\nName Second\n", encoding="utf-8")
+            doc = read_dat(en)
+            self.assertIn("第 1、3 行", doc.duplicate_key_details())
+            with self.assertRaisesRegex(ValueError, "第 1、3 行"):
+                preview_save(en, {"name": "测试"})
+
+            # Path sanitization masks OS usernames
+            masked = sanitize_paths_for_report(r"文件位于 C:\Users\TestUser\Desktop\Mod\English.dat")
+            self.assertNotIn("TestUser", masked)
+            self.assertIn(r"C:\Users\<USER>\Desktop\Mod\English.dat", masked)
+
+            # Hints match common error types
+            self.assertIn("<br>", suggest_troubleshooting_hint("占位符或格式标记不一致"))
+            self.assertIn("UTF-8", suggest_troubleshooting_hint("不是有效的 UTF-8 文件"))
+            self.assertIn("JSON", suggest_troubleshooting_hint("不是合法的 JSON"))
+
+            # Build and export .log file
+            log_error("UnitTest", "模拟异常测试")
+            report = build_diagnostic_report(
+                title="无法保存 Schinese.dat",
+                summary="占位符或格式标记不一致（允许自由使用 <br>）：Name（第 1 行）",
+                context={"路径": r"C:\Users\SecretName\Mod\English.dat"},
+                tb_text="ValueError: test traceback",
+                sanitize=True,
+            )
+            self.assertNotIn("SecretName", report)
+            self.assertIn("C:\\Users\\<USER>\\Mod\\English.dat", report)
+            self.assertIn("ValueError: test traceback", report)
+            self.assertIn("最近运行日志", report)
+
+            out = export_diagnostic_log(root / "diag_out", report)
+            self.assertEqual(out.suffix, ".log")
+            self.assertEqual(out.read_text(encoding="utf-8"), report)
 
 
 if __name__ == "__main__":

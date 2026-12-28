@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 from qfluentwidgets import IndeterminateProgressBar, ProgressBar, TransparentPushButton
 
 from .core import OperationCancelled
+from .core.diagnostics import log_error, set_last_background_traceback
 
 
 class BackgroundTaskRunner(QObject):
@@ -115,8 +116,10 @@ class BackgroundTaskRunner(QObject):
                     pass
                 return
             except Exception as exc:  # noqa: BLE001
+                tb_text = log_error("BackgroundTask", str(exc) or type(exc).__name__, exc=exc)
+                set_last_background_traceback(tb_text)
                 try:
-                    self._sig_failed.emit(run_seq, str(exc))
+                    self._sig_failed.emit(run_seq, str(exc) or f"{type(exc).__name__}")
                 except RuntimeError:
                     pass
                 return

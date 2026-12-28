@@ -518,8 +518,14 @@ def plan_xlsx_import(
             if en_entry is None:
                 errors.append(f"第 {row_no} 行（{rel}）：键 {key_raw} 不存在于 English.dat。")
                 continue
-            if required_tokens(en_entry.value) != required_tokens(zh_val):
-                errors.append(f"第 {row_no} 行（{rel} / {key_raw}）：占位符或格式标记与英文不一致。")
+            exp_tokens = required_tokens(en_entry.value)
+            act_tokens = required_tokens(zh_val)
+            if exp_tokens != act_tokens:
+                exp_txt = "、".join(exp_tokens) if exp_tokens else "无"
+                act_txt = "、".join(act_tokens) if act_tokens else "无"
+                errors.append(
+                    f"第 {row_no} 行（{rel} / {key_raw}）：占位符或格式标记不一致（原文：{exp_txt}；译文：{act_txt}）。"
+                )
                 continue
             current_val = merged.get(folded, "")
             has_real_existing = bool(current_val.strip() and current_val.strip() != en_entry.value.strip())

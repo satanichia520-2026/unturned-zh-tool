@@ -26,16 +26,20 @@ from qfluentwidgets import (
 )
 
 from .async_worker import BackgroundTaskRunner, LoadingBanner
+from .core.diagnostics import consume_last_background_traceback
 from .core.map_locations import (
     LocationCategory,
     MapLocationDocument,
     MapLocationNode,
+    export_map_locations_to_json,
     export_map_locations_to_xlsx,
     load_map_locations,
     location_dat_key,
+    read_map_locations_from_json,
     read_map_locations_from_xlsx,
     save_map_locations,
 )
+from .error_dialog import show_error_dialog
 from .map_preview_window import MapPreviewWindow
 from .ui_style import FlowLayout, disable_smooth_scroll, make_button, make_card, theme_brush
 
@@ -101,16 +105,16 @@ class MapLocationsPage(QWidget):
             tooltip="弹出独立地图窗口预览 GPS 卫星图 / 纸质地图及地名实时显示效果",
         )
         self.export_xlsx_btn = make_button(
-            "导出 Excel…",
+            "导出 Excel / JSON…",
             self.export_excel,
             icon=FluentIcon.DOWNLOAD,
-            tooltip="导出地图地名清单（含 Schinese.dat 键名与译名）到 .xlsx，便于外部批量翻译",
+            tooltip="导出地图地名到 Excel（适合人工表格编辑）或分组 JSON（推荐直接发给 AI 翻译，内置防误解规则头）",
         )
         self.import_xlsx_btn = make_button(
-            "导入 Excel…",
+            "导入 Excel / JSON…",
             self.import_excel,
             icon=FluentIcon.FOLDER_ADD,
-            tooltip="从编辑好的地图地名 .xlsx 读取中文译名并填入表格（核对后再点击保存）",
+            tooltip="从编辑或 AI 翻译好的 .xlsx / .json 读取中文译名并填入表格（核对后再点击保存）",
         )
         self.clear_selected_btn = make_button(
             "清空选中译文",
@@ -176,7 +180,7 @@ class MapLocationsPage(QWidget):
             )
         )
         self.table.verticalHeader().setVisible(False)
-        self.table.setAlternatingRowColors(True)
+        self.table.setAlternatingRowColors(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked
@@ -328,7 +332,14 @@ class MapLocationsPage(QWidget):
         def _fail(message: str) -> None:
             self.loading_banner.finish()
             self._set_busy(False)
-            QMessageBox.warning(self, "读取失败", message)
+            show_error_dialog(
+                self,
+                "读取地图地名失败",
+                message,
+                context={"地图目录": str(root)},
+                tb_text=consume_last_background_traceback(),
+                area="MapLocationsScan",
+            )
 
         def _cancelled() -> None:
             self.loading_banner.finish()
@@ -348,6 +359,8 @@ class MapLocationsPage(QWidget):
 
     def refresh_theme(self) -> None:
         self._apply_filters()
+        if self._preview_window is not None:
+            self._preview_window.refresh_theme()
 
     def _matches_node(self, node: MapLocationNode) -> bool:
         mode = self.category_filter.currentData()
@@ -591,7 +604,14 @@ class MapLocationsPage(QWidget):
         try:
             result = save_map_locations(self._doc, changes)
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "保存失败", str(exc))
+            show_error_dialog(
+                self,
+                "保存地图地名失败",
+                str(exc),
+                context={"地图目录": str(self._doc.map_root), "目标文件": str(self._doc.schinese_path)},
+                exc=exc,
+                area="MapLocationsSave",
+            )
             return False
 
         self._doc = load_map_locations(self._doc.map_root)
@@ -620,38 +640,75 @@ class MapLocationsPage(QWidget):
         if self._doc is None or not self._doc.nodes:
             return
         only_main = self.category_filter.currentData() in {"main", "untranslated_main"}
-        suffix = "_主地图地名.xlsx" if only_main else "_地图地名.xlsx"
-        default_path = str(self._doc.map_root.parent / f"{self._doc.map_root.name}{suffix}")
-        save_path, _ = QFileDialog.getSaveFileName(self, "导出地图地名 Excel", default_path, "Excel 工作簿 (*.xlsx)")
+        stem_suffix = "_主地图地名" if only_main else "_地图地名"
+        default_path = str(self._doc.map_root.parent / f"{self._doc.map_root.name}{stem_suffix}.json")
+        save_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "导出地图地名（JSON 适合 AI 翻译 / Excel 适合人工查看）",
+            default_path,
+            "AI 友好 JSON（推荐丢给 AI 翻译） (*.json);;Excel 工作簿（适合人工查看编辑） (*.xlsx)",
+        )
         if not save_path:
             return
+        out_path = Path(save_path)
+        use_json = out_path.suffix.lower() == ".json" or (
+            out_path.suffix.lower() != ".xlsx" and "json" in selected_filter.lower()
+        )
         try:
-            count, out = export_map_locations_to_xlsx(
-                self._doc,
-                Path(save_path),
-                current_edits=self._edits,
-                only_main_map=only_main,
-            )
+            if use_json:
+                count, out = export_map_locations_to_json(
+                    self._doc,
+                    out_path,
+                    current_edits=self._edits,
+                    only_main_map=only_main,
+                    include_rules=True,
+                )
+            else:
+                count, out = export_map_locations_to_xlsx(
+                    self._doc,
+                    out_path,
+                    current_edits=self._edits,
+                    only_main_map=only_main,
+                )
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "导出失败", str(exc))
+            show_error_dialog(
+                self,
+                "导出地图地名失败",
+                str(exc),
+                context={"地图目录": str(self._doc.map_root), "输出路径": save_path},
+                exc=exc,
+                area="MapLocationsExport",
+            )
             return
-        QMessageBox.information(self, "导出完成", f"已导出 {count} 条地图地名到：\n{out}")
+        extra = "\n提示：JSON 头部已内置详细翻译规则说明，可直接上传给豆包 / DeepSeek / ChatGPT 等 AI 翻译。" if use_json else ""
+        QMessageBox.information(self, "导出完成", f"已导出 {count} 条地图地名到：\n{out}{extra}")
 
     def import_excel(self) -> None:
         if self._doc is None or not self._doc.nodes:
             return
-        xlsx_path, _ = QFileDialog.getOpenFileName(
+        file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "选择要导入的地图地名 Excel",
+            "选择要导入的地图地名文件（JSON 或 Excel）",
             str(self._doc.map_root.parent),
-            "Excel 工作簿 (*.xlsx)",
+            "支持的文件 (*.json *.xlsx);;AI 译文 JSON (*.json);;Excel 工作簿 (*.xlsx)",
         )
-        if not xlsx_path:
+        if not file_path:
             return
+        src = Path(file_path)
         try:
-            imported = read_map_locations_from_xlsx(Path(xlsx_path))
+            if src.suffix.lower() == ".json":
+                imported = read_map_locations_from_json(src)
+            else:
+                imported = read_map_locations_from_xlsx(src)
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "读取 Excel 失败", str(exc))
+            show_error_dialog(
+                self,
+                "读取地图地名译文失败",
+                str(exc),
+                context={"导入文件": str(src), "地图目录": str(self._doc.map_root)},
+                exc=exc,
+                area="MapLocationsImport",
+            )
             return
 
         by_id = {node.node_id: node for node in self._doc.nodes}
@@ -682,7 +739,7 @@ class MapLocationsPage(QWidget):
         self._sync_preview_window()
         QMessageBox.information(
             self,
-            "Excel 导入完成",
+            "导入完成",
             f"已将 {applied} 条地名译文填入表格（尚未写入 Schinese.dat）。\n请核对无误后点击“保存修改 (Ctrl+S)”写入。",
         )
 

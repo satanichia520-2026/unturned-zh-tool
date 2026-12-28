@@ -33,7 +33,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QListView,
-    QListWidget,
     QListWidgetItem,
     QMessageBox,
     QScrollArea,
@@ -51,6 +50,7 @@ from qfluentwidgets import (
     ComboBox,
     FluentIcon,
     LineEdit,
+    ListWidget,
     SearchLineEdit,
     SegmentedWidget,
     TableView,
@@ -60,6 +60,8 @@ from qfluentwidgets import (
 
 from .asset_detail_sheet import AssetDetailSheet
 from .async_worker import BackgroundTaskRunner, LoadingBanner
+from .core.diagnostics import consume_last_background_traceback
+from .error_dialog import show_error_dialog
 from .core.assets import (
     CATEGORY_TREE_SCHEMA,
     RARITY_LABELS,
@@ -629,8 +631,9 @@ class MultiSourcePickerDialog(QDialog):
         self.search_input.setPlaceholderText("筛选模组名、地图名或创意工坊 ID…")
         self.search_input.textChanged.connect(self._filter_list)
 
-        self.list_widget = QListWidget()
-        self.list_widget.setAlternatingRowColors(True)
+        self.list_widget = ListWidget()
+        disable_smooth_scroll(self.list_widget)
+        self.list_widget.setAlternatingRowColors(False)
 
         selected_resolved: set[Path] = set()
         for sp in selected_paths:
@@ -896,7 +899,7 @@ class AssetBrowserPage(QWidget):
         self.category_tree.setBorderRadius(8)
         disable_smooth_scroll(self.category_tree)
         self.category_tree.setHeaderLabels(("分类浏览",))
-        self.category_tree.setAlternatingRowColors(True)
+        self.category_tree.setAlternatingRowColors(False)
         self.category_tree.currentItemChanged.connect(self._on_category_changed)
 
         self.cat_card = make_card()
@@ -929,7 +932,7 @@ class AssetBrowserPage(QWidget):
         disable_smooth_scroll(self.table_view)
         self.table_view.setModel(self.model)
         self.table_view.verticalHeader().setVisible(False)
-        self.table_view.setAlternatingRowColors(True)
+        self.table_view.setAlternatingRowColors(False)
         self.table_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table_view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -1693,7 +1696,14 @@ class AssetBrowserPage(QWidget):
         def _fail(message: str) -> None:
             self.loading_banner.finish()
             self._set_busy(False)
-            QMessageBox.warning(self, "资产扫描失败", message)
+            show_error_dialog(
+                self,
+                "资产扫描失败",
+                message,
+                context={"扫描目录": "；".join(str(r) for r in roots), "合并原版": merge_vanilla},
+                tb_text=consume_last_background_traceback(),
+                area="AssetBrowserScan",
+            )
 
         def _cancelled() -> None:
             self.loading_banner.finish()

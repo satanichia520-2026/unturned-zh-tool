@@ -9,13 +9,12 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QCheckBox,
     QHBoxLayout,
     QLabel,
-    QRadioButton,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import CheckBox, RadioButton
 
 from .core.map_locations import LocationCategory, MapLocationDocument, MapLocationNode
 from .ui_style import get_active_palette, make_button, make_card
@@ -141,7 +140,7 @@ class _MapRadarCanvas(QWidget):
         return ((u - 0.5) * span, (0.5 - v) * span)
 
     def fit_to_view(self) -> None:
-        if self._pixmap.isNull() or self.width() <= 10 or self.height() <= 10:
+        if self._pixmap.isNull() or not self.isVisible() or self.width() <= 10 or self.height() <= 10:
             self._needs_initial_fit = True
             return
         self._needs_initial_fit = False
@@ -170,6 +169,11 @@ class _MapRadarCanvas(QWidget):
         self._offset = anchor - rel * scale
         self.zoom_changed.emit(self._zoom)
         self.update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._needs_initial_fit:
+            self.fit_to_view()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -371,9 +375,11 @@ class MapPreviewWindow(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, Qt.WindowType.Window)
+        self.setObjectName("popupWindow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setWindowTitle("地图雷达预览（GPS / 纸质地图）")
-        self.resize(860, 820)
-        self.setMinimumSize(560, 520)
+        self.resize(900, 820)
+        self.setMinimumSize(620, 520)
 
         self._map_root: Path | None = None
         self._gps_pixmap = QPixmap()
@@ -387,20 +393,20 @@ class MapPreviewWindow(QWidget):
         bar_layout.setSpacing(10)
 
         self._mode_group = QButtonGroup(self)
-        self.gps_radio = QRadioButton("卫星地图 (GPS)")
-        self.chart_radio = QRadioButton("纸质地图 (Chart)")
+        self.gps_radio = RadioButton("卫星地图 (GPS)")
+        self.chart_radio = RadioButton("纸质地图 (Chart)")
         self._mode_group.addButton(self.gps_radio)
         self._mode_group.addButton(self.chart_radio)
         self.chart_radio.setChecked(True)
         self.gps_radio.toggled.connect(self._switch_layer)
 
-        self.show_labels_check = QCheckBox("地名标签")
+        self.show_labels_check = CheckBox("地名标签")
         self.show_labels_check.setChecked(True)
-        self.show_en_check = QCheckBox("英文对照")
+        self.show_en_check = CheckBox("英文对照")
         self.show_en_check.setChecked(False)
-        self.show_other_check = QCheckBox("其他/隐藏点")
+        self.show_other_check = CheckBox("其他/隐藏点")
         self.show_other_check.setChecked(False)
-        self.show_grid_check = QCheckBox("网格")
+        self.show_grid_check = CheckBox("网格")
         self.show_grid_check.setChecked(True)
 
         for cb in (self.show_labels_check, self.show_en_check, self.show_other_check, self.show_grid_check):
@@ -472,6 +478,12 @@ class MapPreviewWindow(QWidget):
 
     def focus_node(self, node_id: str | None) -> None:
         self.canvas.set_selected_node(node_id, center=True)
+
+    def refresh_theme(self) -> None:
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.canvas.update()
+        self.update()
 
     def _switch_layer(self) -> None:
         pix = self._gps_pixmap if self.gps_radio.isChecked() else self._chart_pixmap

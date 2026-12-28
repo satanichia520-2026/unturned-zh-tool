@@ -25,6 +25,7 @@ import tempfile
 from .dat import _ENTRY, _unescape, read_dat
 from .excel import read_xlsx, write_xlsx
 from .export import backup_file, format_dat_entry
+from .json_io import _atomic_write_json, loads_tolerant_json
 
 
 class LocationCategory(StrEnum):
@@ -893,4 +894,92 @@ def read_map_locations_from_xlsx(xlsx_path: Path) -> dict[str, str]:
         if raw_key and target:
             key = location_dat_key(raw_key) if using_english_col else raw_key
             result[key] = target
+    return result
+
+
+MAP_LOCATION_JSON_FORMAT = "unturned-map-locations-zh-v1"
+
+MAP_LOCATION_AI_INSTRUCTIONS: dict[str, object] = {
+    "role": "你是《Unturned（未转变者）》游戏地图地名的专业简体中文本地化译者。",
+    "task": (
+        "请阅读下方 locations 数组中的每个地点，将英文原名 (en) 翻译为简洁地道的简体中文地名并填入对应的 zh 字段。"
+        "这些地名会直接显示在游戏内 GPS 卫星地图与纸质地图上。"
+    ),
+    "strict_rules": [
+        "1.【只填 zh 字段】严禁修改、删除或翻译 format、ai_instructions、map_name、locations 以及每个地点的 key、category、visible、coords、en、note 字段。",
+        "2.【严禁增删条目】请保持 locations 数组条目完整，不要省略或截断任何条目。",
+        "3.【简洁单行】zh 译名必须是单行纯文本，严禁包含换行符（\\n / \\r / <br>）；地名应尽量简短清晰（通常 2~8 个汉字），避免在地图上遮挡重叠。",
+        "4.【主地图与隐藏节点】category 为「主地图区域」或 visible 为 true 的节点最优先翻译；若某节点明显是调试占位符（如 debug）或不需要显示在地图上的隐藏节点（visible 为 false），zh 可留空字符串 \"\"。",
+        "5.【合法 JSON】必须输出严格合法的 UTF-8 JSON，不要夹杂注释或尾随逗号。",
+    ],
+    "output_requirement": "请直接返回完整的翻译后 JSON 内容，以便用户一键导回「未转变者汉化」工具的地图地名页。",
+}
+
+
+def export_map_locations_to_json(
+    doc: MapLocationDocument,
+    output_path: Path,
+    *,
+    current_edits: dict[str, str] | None = None,
+    only_main_map: bool = False,
+    include_rules: bool = True,
+) -> tuple[int, Path]:
+    """Export map location nodes as AI-friendly JSON with detailed translation instructions."""
+    edits = current_edits or {}
+    items: list[dict[str, object]] = []
+    for node in doc.nodes:
+        if only_main_map and node.category is not LocationCategory.MAIN_MAP:
+            continue
+        translated = edits.get(node.node_id, node.translated_name)
+        items.append(
+            {
+                "key": node.dat_key,
+                "en": node.name,
+                "zh": translated,
+                "category": str(node.category),
+                "visible": bool(node.is_visible_on_map),
+                "coords": node.position_xz_text,
+                "note": node.category_reason,
+            }
+        )
+    out = Path(output_path)
+    if out.suffix.lower() != ".json":
+        out = out.with_suffix(".json")
+
+    payload: dict[str, object] = {"format": MAP_LOCATION_JSON_FORMAT, "map_name": doc.map_root.name}
+    if include_rules:
+        payload["ai_instructions"] = MAP_LOCATION_AI_INSTRUCTIONS
+    payload["locations"] = items
+    _atomic_write_json(out, payload)
+    return len(items), out
+
+
+def read_map_locations_from_json(json_path: Path) -> dict[str, str]:
+    """Read key -> Chinese translation mapping from an exported map locations .json."""
+    path = Path(json_path)
+    raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    data = loads_tolerant_json(raw, source_name=path.name)
+
+    if isinstance(data, dict) and isinstance(data.get("locations"), list):
+        rows = data["locations"]
+    elif isinstance(data, list):
+        rows = data
+    else:
+        raise ValueError(f"{path.name} 格式不符合地图地名 JSON 规范（缺少 locations 数组）。")
+
+    result: dict[str, str] = {}
+    for idx, item in enumerate(rows, start=1):
+        if not isinstance(item, dict):
+            continue
+        raw_key = str(item.get("key") or item.get("地名键名 (Schinese.dat)") or item.get("en") or "").strip()
+        zh = ""
+        for field in ("zh", "chinese", "translation", "中文译名", "译名"):
+            if field in item and item[field] is not None:
+                if not isinstance(item[field], str):
+                    raise ValueError(f"{path.name} 第 {idx} 条的 {field} 必须是字符串。")
+                zh = item[field].replace("\r", " ").replace("\n", " ").strip()
+                break
+        if raw_key and zh:
+            key = location_dat_key(raw_key) if " " in raw_key else raw_key
+            result[key] = zh
     return result

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPoint, QRect, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QPoint, QRect, QSettings, QSize, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLayout,
+    QMessageBox,
     QPushButton,
     QStyle,
     QWidget,
@@ -208,6 +209,12 @@ def build_stylesheet(config: ThemeConfig) -> str:
         subtle_bg = "#323238"
         subtle_hover = "#3b3b44"
         subtle_border = "#45454f"
+        view_bg = "#25252a"
+        alt_row_bg = "#2b2b31"
+        accent_hover = _blend(accent, "#ffffff", 0.12)
+        accent_pressed = _blend(accent, "#000000", 0.14)
+        disabled_bg = "#2a2a30"
+        disabled_text = "#71717a"
     else:
         dialog_bg = "#f4f6fa"
         canvas_bg = "#f4f6fa"
@@ -237,6 +244,12 @@ def build_stylesheet(config: ThemeConfig) -> str:
         subtle_bg = "#f1f5f9"
         subtle_hover = "#e5ecf5"
         subtle_border = "#cfd8e3"
+        view_bg = "#ffffff"
+        alt_row_bg = "#f8fafc"
+        accent_hover = _blend(accent, "#000000", 0.08)
+        accent_pressed = _blend(accent, "#000000", 0.18)
+        disabled_bg = "#e2e8f0"
+        disabled_text = "#94a3b8"
 
     fs = cfg.font_size
     fs_small = max(11, fs - 1)
@@ -244,9 +257,57 @@ def build_stylesheet(config: ThemeConfig) -> str:
     fs_hero = fs + 5
 
     return f"""
-QDialog {{
+QDialog, QMessageBox, QWidget#popupWindow {{
     background: {dialog_bg};
     color: {text};
+}}
+
+QDialogButtonBox QPushButton, QMessageBox QPushButton {{
+    background: {subtle_bg};
+    color: {text};
+    border: 1px solid {subtle_border};
+    border-radius: 6px;
+    padding: 6px 16px;
+    min-width: 72px;
+    font-weight: 500;
+}}
+
+QDialogButtonBox QPushButton:hover, QMessageBox QPushButton:hover {{
+    background: {subtle_hover};
+    border-color: {accent};
+}}
+
+QDialogButtonBox QPushButton:pressed, QMessageBox QPushButton:pressed {{
+    background: {sel_bg};
+}}
+
+QDialogButtonBox QPushButton:disabled, QMessageBox QPushButton:disabled {{
+    background: {disabled_bg};
+    color: {disabled_text};
+    border-color: {card_border};
+}}
+
+QDialogButtonBox QPushButton[variant="primary"] {{
+    background: {accent};
+    color: #ffffff;
+    border: 1px solid {accent};
+    font-weight: 600;
+}}
+
+QDialogButtonBox QPushButton[variant="primary"]:hover {{
+    background: {accent_hover};
+    border-color: {accent_hover};
+}}
+
+QDialogButtonBox QPushButton[variant="primary"]:pressed {{
+    background: {accent_pressed};
+    border-color: {accent_pressed};
+}}
+
+QDialogButtonBox QPushButton[variant="primary"]:disabled {{
+    background: {disabled_bg};
+    color: {disabled_text};
+    border-color: {card_border};
 }}
 
 StackedWidget {{
@@ -363,9 +424,30 @@ PushButton[variant="subtle"]:hover {{
     border-color: {accent};
 }}
 
-TableWidget, TreeWidget, TableView, QListView {{
+TableWidget, TreeWidget, TableView, QListView, QListWidget, ListWidget {{
     border: 1px solid {view_border};
     border-radius: 8px;
+    alternate-background-color: {alt_row_bg};
+}}
+
+QListWidget {{
+    background: {view_bg};
+    color: {text};
+    outline: 0;
+}}
+
+QListWidget::item {{
+    padding: 5px 8px;
+    border-radius: 5px;
+}}
+
+QListWidget::item:hover {{
+    background: {tab_hover};
+}}
+
+QListWidget::item:selected {{
+    background: {sel_bg};
+    color: {title_text};
 }}
 
 QHeaderView::section {{
@@ -462,11 +544,22 @@ QScrollArea > QWidget > QWidget {{
 }}
 
 QKeySequenceEdit {{
+    background: transparent;
+    border: none;
+}}
+
+QKeySequenceEdit QLineEdit {{
     background: {input_bg};
     color: {text};
     border: 1px solid {view_border};
     border-radius: 6px;
     padding: 4px 8px;
+    selection-background-color: {sel_bg};
+    selection-color: {title_text};
+}}
+
+QKeySequenceEdit QLineEdit:focus {{
+    border-color: {accent};
 }}
 """
 
@@ -674,42 +767,15 @@ class SegmentedProgressBar(QWidget):
             painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._percent_text)
 
 
-class ToastBanner(QFrame):
-    """Legacy fallback toast banner (MainWindow now uses Fluent InfoBar)."""
-
-    def __init__(self, parent: QWidget) -> None:
-        super().__init__(parent)
-        self.setObjectName("toastBanner")
-        self.setProperty("tone", "info")
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 8, 14, 8)
-        self._label = QLabel("")
-        self._label.setWordWrap(False)
-        layout.addWidget(self._label)
-
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self.hide)
-        self.hide()
-
-    def show_message(self, message: str, *, tone: str = "info", duration_ms: int = 2600) -> None:
-        self._label.setText(message)
-        self.setProperty("tone", tone)
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.adjustSize()
-        self.reposition()
-        self.raise_()
-        self.show()
-        self._timer.start(duration_ms)
-
-    def reposition(self) -> None:
-        parent = self.parentWidget()
-        if parent is None:
-            return
-        x = max(16, parent.width() - self.width() - 22)
-        y = max(16, parent.height() - self.height() - 38)
-        self.move(x, y)
+def show_plain_warning(parent: QWidget | None, title: str, text: str) -> None:
+    """Show a warning QMessageBox forcing PlainText so tags like <br> or <color=...> are never parsed as HTML."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+    box.exec()
 
 
 class FlowLayout(QLayout):

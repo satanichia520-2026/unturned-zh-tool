@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal
@@ -21,7 +23,9 @@ from . import __version__
 from .asset_browser_page import AssetBrowserPage
 from .async_worker import BackgroundTaskRunner
 from .comparison_page import ComparisonPage
+from .core.diagnostics import init_logging, log_error
 from .core.updater import UpdateInfo, check_latest_release
+from .error_dialog import show_error_dialog
 from .manual_page import ManualPage, ManualQueueItem
 from .map_locations_page import MapLocationsPage
 from .settings_page import SettingsPage
@@ -423,12 +427,57 @@ def _app_icon() -> QIcon:
     return QIcon(str(icon_file)) if icon_file.is_file() else QIcon()
 
 
+def _install_global_exception_hooks(window: MainWindow) -> None:
+    """Capture unexpected uncaught exceptions into diagnostics log and show ErrorDetailDialog."""
+    prev_sys_hook = sys.excepthook
+    prev_thread_hook = getattr(threading, "excepthook", None)
+
+    def _sys_hook(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            prev_sys_hook(exc_type, exc_value, exc_tb)
+            return
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        log_error("UncaughtException", str(exc_value) or exc_type.__name__, tb_text=tb_text)
+        try:
+            if QApplication.instance() is not None and QGuiApplication.platformName() != "offscreen":
+                show_error_dialog(
+                    window if window.isVisible() else None,
+                    "程序遇到未预期错误",
+                    f"{exc_type.__name__}：{exc_value}",
+                    tb_text=tb_text,
+                    area="UncaughtException",
+                )
+        except Exception:  # noqa: BLE001
+            prev_sys_hook(exc_type, exc_value, exc_tb)
+
+    def _thread_hook(args) -> None:
+        if issubclass(args.exc_type, SystemExit):
+            return
+        tb_text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        log_error(
+            "ThreadException",
+            f"后台线程 {getattr(args.thread, 'name', '')} 异常：{args.exc_value}",
+            tb_text=tb_text,
+        )
+        if prev_thread_hook is not None:
+            try:
+                prev_thread_hook(args)
+            except Exception:  # noqa: BLE001
+                pass
+
+    sys.excepthook = _sys_hook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thread_hook
+
+
 def main() -> int:
+    init_logging()
     app = QApplication(sys.argv)
     icon = _app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)
     window = MainWindow()
+    _install_global_exception_hooks(window)
     window.show()
     return app.exec()
 

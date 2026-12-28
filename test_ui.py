@@ -611,6 +611,95 @@ class WorkflowUiTests(unittest.TestCase):
 
             win.close()
 
+    def test_dark_mode_legacy_widgets_cleaned_and_alternating_rows_disabled(self):
+        from qfluentwidgets import CheckBox, RadioButton, TogglePushButton
+        from unturned_translator.map_preview_window import MapPreviewWindow
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = QSettings(str(root / "dark.ini"), QSettings.Format.IniFormat)
+            settings.setValue("theme/mode", "dark")
+            settings.setValue("paths/auto_detected_once", True)
+
+            win = MainWindow(settings=settings)
+            self.assertFalse(win.workshop_page.folder_tree.alternatingRowColors())
+            self.assertFalse(win.workshop_page.table.alternatingRowColors())
+            self.assertFalse(win.manual_page.entries.alternatingRowColors())
+            self.assertFalse(win.comparison_page.results.alternatingRowColors())
+            self.assertFalse(win.comparison_page.keys.alternatingRowColors())
+            self.assertFalse(win.map_locations_page.table.alternatingRowColors())
+            self.assertFalse(win.asset_browser_page.category_tree.alternatingRowColors())
+            self.assertFalse(win.asset_browser_page.table_view.alternatingRowColors())
+            self.assertIsInstance(win.manual_page.path_toggle, TogglePushButton)
+            self.assertIsInstance(win.manual_page.model_viewer.auto_rotate_check, CheckBox)
+
+            radar = MapPreviewWindow(win)
+            self.assertEqual(radar.objectName(), "popupWindow")
+            self.assertIsInstance(radar.gps_radio, RadioButton)
+            self.assertIsInstance(radar.show_labels_check, CheckBox)
+            radar.close()
+            win.close()
+
+    def test_export_and_import_dialogs_support_grouped_json_and_excel(self):
+        import json
+        from unturned_translator.core.json_io import export_entries_to_json
+        from unturned_translator.core.workshop import scan_workshop_entries
+        from unturned_translator.workshop_page import ExcelExportDialog, ExcelImportPreviewDialog
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ws = root / "mod"
+            (ws / "Items" / "Sword").mkdir(parents=True)
+            (ws / "Items" / "Sword" / "English.dat").write_text("Name Iron Sword\nDescription Sharp.\n", encoding="utf-8")
+
+            exp_dlg = ExcelExportDialog(None, checked_count=1, visible_count=1, has_review_context=True, default_format="json")
+            self.assertEqual(exp_dlg.selected_format(), "json")
+            self.assertTrue(exp_dlg.col_box.isHidden())
+            self.assertFalse(exp_dlg.json_box.isHidden())
+            self.assertTrue(exp_dlg.include_json_rules())
+            exp_dlg.fmt_excel.setChecked(True)
+            self.assertEqual(exp_dlg.selected_format(), "xlsx")
+            self.assertFalse(exp_dlg.col_box.isHidden())
+            self.assertTrue(exp_dlg.json_box.isHidden())
+            exp_dlg.close()
+
+            entries = scan_workshop_entries(ws)
+            jres = export_entries_to_json(entries, root / "mod_zh.json")
+            data = json.loads(jres.primary_path.read_text(encoding="utf-8"))
+            data["files"][0]["entries"]["Name"]["zh"] = "铁剑"
+            jres.primary_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            imp_dlg = ExcelImportPreviewDialog(None, ws, [jres.primary_path])
+            self.assertIsNotNone(imp_dlg.plan)
+            self.assertEqual(len(imp_dlg.plan.file_plans), 1)
+            self.assertTrue(imp_dlg.ok_button.isEnabled())
+            self.assertTrue(imp_dlg.export_err_log_btn.isHidden())
+            imp_dlg.close()
+
+            # Error dialog keeps <br> literal, supports privacy toggle, and import preview reveals log export on error
+            from unturned_translator.error_dialog import ErrorDetailDialog
+
+            err_dlg = ErrorDetailDialog(
+                None,
+                title="无法保存 Schinese.dat",
+                summary="占位符或格式标记不一致（允许自由使用 <br>）：Interactability_Text_Line_1",
+                context={"文件": r"C:\Users\Alice\Mod\English.dat"},
+                tb_text="ValueError: token mismatch",
+            )
+            self.assertIn("<br>", err_dlg.detail_edit.toPlainText())
+            self.assertNotIn("Alice", err_dlg.detail_edit.toPlainText())
+            err_dlg.sanitize_check.setChecked(False)
+            self.assertIn("Alice", err_dlg.detail_edit.toPlainText())
+            err_dlg.close()
+
+            bad_json = root / "bad.json"
+            bad_json.write_text("{ broken json", encoding="utf-8")
+            bad_imp = ExcelImportPreviewDialog(None, ws, [bad_json])
+            self.assertIsNone(bad_imp.plan)
+            self.assertFalse(bad_imp.ok_button.isEnabled())
+            self.assertFalse(bad_imp.export_err_log_btn.isHidden())
+            bad_imp.close()
+
 
 if __name__ == "__main__":
     unittest.main()

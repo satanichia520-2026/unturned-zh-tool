@@ -9,4 +9,6 @@ drafts/
 build/
 dist/
 Icons/
+logs/
+*.log
 .agents/

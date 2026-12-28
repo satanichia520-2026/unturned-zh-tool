@@ -40,12 +40,21 @@ from qfluentwidgets import (
 
 from .async_worker import BackgroundTaskRunner, LoadingBanner
 from .core.comparison import FileDifference
+from .core.diagnostics import (
+    build_diagnostic_report,
+    consume_last_background_traceback,
+    default_export_log_filename,
+    export_diagnostic_log,
+    log_error,
+)
 from .core.excel import (
     EXCEL_COLUMNS,
     apply_xlsx_import,
     export_entries_to_xlsx,
     plan_xlsx_import,
 )
+from .core.json_io import export_entries_to_json, plan_json_import
+from .error_dialog import show_error_dialog
 from .core.workshop import (
     SchineseExportCollection,
     TranslationStatus,
@@ -80,19 +89,42 @@ class ExcelExportDialog(QDialog):
         checked_count: int,
         visible_count: int,
         has_review_context: bool,
+        default_format: str = "xlsx",
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("导出到 Excel (.xlsx)")
-        self.resize(460, 440)
+        self.setWindowTitle("导出译文文本（Excel / 分组 JSON）")
+        self.resize(560, 530)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
 
+        # Format picker (Excel for human review vs Grouped JSON for AI translation)
+        fmt_box = QGroupBox("导出格式")
+        fmt_layout = QVBoxLayout(fmt_box)
+        self._fmt_group = QButtonGroup(self)
+        self.fmt_excel = RadioButton("Excel 工作簿 (.xlsx) — 方便人工打开查看、WPS/Excel 表格编辑与校对")
+        self.fmt_json = RadioButton("分组 JSON (.json) — 更适合直接丢给 AI（豆包 / DeepSeek / GPT 等）翻译")
+        self._fmt_group.addButton(self.fmt_excel)
+        self._fmt_group.addButton(self.fmt_json)
+        if default_format == "json":
+            self.fmt_json.setChecked(True)
+        else:
+            self.fmt_excel.setChecked(True)
+        self.fmt_hint = QLabel("")
+        self.fmt_hint.setWordWrap(True)
+        self.fmt_hint.setObjectName("mutedHint")
+        fmt_layout.addWidget(self.fmt_excel)
+        fmt_layout.addWidget(self.fmt_json)
+        fmt_layout.addWidget(self.fmt_hint)
+
         # Scope
         scope_box = QGroupBox("导出文件范围")
         scope_layout = QVBoxLayout(scope_box)
+        self._scope_group = QButtonGroup(self)
         self.scope_checked = RadioButton(f"仅导出已勾选的文件（{checked_count} 个）")
         self.scope_visible = RadioButton(f"导出当前筛选列表全部文件（{visible_count} 个）")
+        self._scope_group.addButton(self.scope_checked)
+        self._scope_group.addButton(self.scope_visible)
         if checked_count > 0:
             self.scope_checked.setChecked(True)
         else:
@@ -112,9 +144,9 @@ class ExcelExportDialog(QDialog):
             self.row_filter.addItem("仅版本对照修改/新增条目", userData="changed_or_added")
         row_layout.addWidget(self.row_filter)
 
-        # Column picker
-        col_box = QGroupBox("选择导出列（保留“相对路径、键名、中文译文”即可直接导回）")
-        col_layout = QVBoxLayout(col_box)
+        # Excel column picker
+        self.col_box = QGroupBox("选择 Excel 导出列（保留“相对路径、键名、中文译文”即可直接导回）")
+        col_layout = QVBoxLayout(self.col_box)
         self.column_checks: dict[str, CheckBox] = {}
         default_checked = {"relative_path", "key", "english", "chinese", "entry_status"}
         if has_review_context:
@@ -127,16 +159,71 @@ class ExcelExportDialog(QDialog):
             self.column_checks[code] = cb
             col_layout.addWidget(cb)
 
+        # Grouped JSON options
+        self.json_box = QGroupBox("分组 JSON 选项（专为直接丢给 AI 翻译优化）")
+        json_layout = QVBoxLayout(self.json_box)
+        split_row = QHBoxLayout()
+        split_row.setContentsMargins(0, 0, 0, 0)
+        split_row.addWidget(QLabel("自动分卷拆分："))
+        self.json_split_combo = ComboBox()
+        self.json_split_combo.addItem("不拆分（导出单个 .json）", userData=0)
+        self.json_split_combo.addItem("每 100 条拆一卷（适合豆包等短上下文网页 AI）", userData=100)
+        self.json_split_combo.addItem("每 200 条拆一卷（推荐，防 AI 输出截断）", userData=200)
+        self.json_split_combo.addItem("每 300 条拆一卷", userData=300)
+        self.json_split_combo.addItem("每 500 条拆一卷", userData=500)
+        split_row.addWidget(self.json_split_combo, 1)
+        json_layout.addLayout(split_row)
+
+        self.json_rules_check = CheckBox("头部写入详细 AI 翻译规则说明（推荐，防豆包等 AI 改坏格式与标签）")
+        self.json_rules_check.setChecked(True)
+        self.json_item_id_check = CheckBox("附带物品 ID (item_id) 便于 AI 结合上下文识别同系列物品")
+        self.json_item_id_check.setChecked(True)
+        json_layout.addWidget(self.json_rules_check)
+        json_layout.addWidget(self.json_item_id_check)
+
+        self.json_review_check: CheckBox | None = None
+        if has_review_context:
+            self.json_review_check = CheckBox("附带旧版英文 / 旧版中文参考（old_en / old_zh）")
+            self.json_review_check.setChecked(True)
+            json_layout.addWidget(self.json_review_check)
+
+        json_tip = QLabel("提示：同一 English.dat 不会跨卷拆断；翻译完成后点击“导入 Excel / JSON…”可一次多选全部分卷导回。")
+        json_tip.setWordWrap(True)
+        json_tip.setObjectName("mutedHint")
+        json_layout.addWidget(json_tip)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("选择导出位置…")
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_btn.setText("选择导出位置…")
+        ok_btn.setProperty("variant", "primary")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
+        layout.addWidget(fmt_box)
         layout.addWidget(scope_box)
         layout.addWidget(row_box)
-        layout.addWidget(col_box)
+        layout.addWidget(self.col_box)
+        layout.addWidget(self.json_box)
         layout.addWidget(buttons)
+
+        self.fmt_excel.toggled.connect(self._sync_format_ui)
+        self.fmt_json.toggled.connect(self._sync_format_ui)
+        self._sync_format_ui()
+
+    def _sync_format_ui(self) -> None:
+        is_json = self.fmt_json.isChecked()
+        self.col_box.setHidden(is_json)
+        self.json_box.setHidden(not is_json)
+        if is_json:
+            self.fmt_hint.setText(
+                "分组 JSON 按文件聚合同物品/NPC 的全部词条，省 Token 且保留完整上下文，头部自带详细规则防 AI 理解失误。"
+            )
+        else:
+            self.fmt_hint.setText("Excel 表格方便人工筛选、检索与 WPS/Excel 审校，也适合团队协作填表。")
+
+    def selected_format(self) -> str:
+        return "json" if self.fmt_json.isChecked() else "xlsx"
 
     def selected_scope(self) -> str:
         return "checked" if self.scope_checked.isChecked() else "visible"
@@ -147,14 +234,28 @@ class ExcelExportDialog(QDialog):
     def selected_columns(self) -> list[str]:
         return [code for code, cb in self.column_checks.items() if cb.isChecked()]
 
+    def selected_json_split(self) -> int:
+        return int(self.json_split_combo.currentData() or 0)
+
+    def include_json_rules(self) -> bool:
+        return self.json_rules_check.isChecked()
+
+    def include_json_item_id(self) -> bool:
+        return self.json_item_id_check.isChecked()
+
+    def include_json_review_context(self) -> bool:
+        return self.json_review_check.isChecked() if self.json_review_check is not None else False
+
 
 class ExcelImportPreviewDialog(QDialog):
-    def __init__(self, parent: QWidget | None, root: Path, xlsx_path: Path) -> None:
+    def __init__(self, parent: QWidget | None, root: Path, source_paths: Path | list[Path]) -> None:
         super().__init__(parent)
-        self.setWindowTitle("从 Excel 导回 Schinese.dat")
-        self.resize(580, 440)
         self._root = root
-        self._xlsx_path = xlsx_path
+        self._paths = [Path(source_paths)] if isinstance(source_paths, (str, Path)) else [Path(p) for p in source_paths]
+        self._is_json = bool(self._paths) and all(p.suffix.lower() == ".json" for p in self._paths)
+        fmt_label = "分组 JSON" if self._is_json else "Excel"
+        self.setWindowTitle(f"从 {fmt_label} 导回 Schinese.dat")
+        self.resize(600, 450)
         self.plan = None
 
         layout = QVBoxLayout(self)
@@ -171,6 +272,8 @@ class ExcelImportPreviewDialog(QDialog):
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
 
+        self._last_error_text = ""
+
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.ok_button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
         self.ok_button.setText("确认导入写入")
@@ -179,25 +282,100 @@ class ExcelImportPreviewDialog(QDialog):
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
 
-        layout.addWidget(QLabel(f"源文件：{xlsx_path}"))
+        self.export_err_log_btn = make_button(
+            "导出异常日志 (.log)…",
+            self._export_error_log,
+            variant="subtle",
+            icon=FluentIcon.DOWNLOAD,
+            tooltip="将全部异常明细与环境信息保存为 .log 文件，方便逐条排查或发给开发者",
+        )
+        self.export_err_log_btn.setHidden(True)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.setContentsMargins(0, 0, 0, 0)
+        bottom_row.addWidget(self.export_err_log_btn)
+        bottom_row.addStretch(1)
+        bottom_row.addWidget(self.buttons)
+
+        if len(self._paths) == 1:
+            src_text = f"源文件：{self._paths[0]}"
+        else:
+            names = "、".join(p.name for p in self._paths[:3])
+            more = f" 等共 {len(self._paths)} 个文件" if len(self._paths) > 3 else f"（共 {len(self._paths)} 个分卷）"
+            src_text = f"源文件：{names}{more}"
+        src_lbl = QLabel(src_text)
+        src_lbl.setWordWrap(True)
+
+        layout.addWidget(src_lbl)
         layout.addWidget(self.overwrite_check)
         layout.addWidget(self.summary_label)
         layout.addWidget(self.details, 1)
-        layout.addWidget(self.buttons)
+        layout.addLayout(bottom_row)
         self._recompute()
 
-    def _recompute(self) -> None:
+    def _export_error_log(self) -> None:
+        default_dir = self._paths[0].parent if self._paths else Path.cwd()
+        default_path = str(default_dir / default_export_log_filename("unturned-zh-import-errors"))
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出导入异常日志 (.log)",
+            default_path,
+            "日志文件 (*.log);;文本文件 (*.txt)",
+        )
+        if not save_path:
+            return
+        all_errors = (
+            "\n".join(f"- {err}" for err in self.plan.errors)
+            if self.plan is not None and self.plan.errors
+            else self._last_error_text
+        )
+        report = build_diagnostic_report(
+            title="译文导入预检异常报告",
+            summary=self.summary_label.text(),
+            detail=all_errors,
+            context={
+                "目标父文件夹": str(self._root),
+                "源文件": "；".join(str(p) for p in self._paths),
+                "格式": "分组 JSON" if self._is_json else "Excel (.xlsx)",
+            },
+            include_recent_logs=True,
+            sanitize=True,
+        )
         try:
-            self.plan = plan_xlsx_import(
-                self._root,
-                self._xlsx_path,
-                overwrite_existing_values=self.overwrite_check.isChecked(),
-            )
+            out = export_diagnostic_log(Path(save_path), report)
+        except OSError as exc:
+            show_error_dialog(self, "导出日志失败", str(exc), exc=exc, area="ImportPreview")
+            return
+        QMessageBox.information(self, "异常日志已导出", f"全部异常详情已保存至：\n{out}")
+
+    def _recompute(self) -> None:
+        self._last_error_text = ""
+        try:
+            if self._is_json:
+                self.plan = plan_json_import(
+                    self._root,
+                    self._paths,
+                    overwrite_existing_values=self.overwrite_check.isChecked(),
+                )
+            else:
+                self.plan = plan_xlsx_import(
+                    self._root,
+                    self._paths[0],
+                    overwrite_existing_values=self.overwrite_check.isChecked(),
+                )
         except (OSError, ValueError) as exc:
             self.plan = None
+            self._last_error_text = str(exc)
+            log_error(
+                "ImportPreview",
+                f"预检失败：{exc}",
+                exc=exc,
+                context={"父文件夹": str(self._root), "文件数": len(self._paths)},
+            )
             self.summary_label.setText(f"预检失败：{exc}")
             self.details.setPlainText(str(exc))
             self.ok_button.setEnabled(False)
+            self.export_err_log_btn.setHidden(False)
             return
 
         new_files = sum(1 for f in self.plan.file_plans if not f.existing_target)
@@ -209,10 +387,10 @@ class ExcelImportPreviewDialog(QDialog):
         )
         lines: list[str] = []
         if self.plan.errors:
-            lines.append("【异常条目（将跳过，不写入）】")
+            lines.append("【异常条目（将跳过，不写入；点击左下角可导出全部异常日志）】")
             lines.extend(f"  - {err}" for err in self.plan.errors[:40])
             if len(self.plan.errors) > 40:
-                lines.append(f"  ... 共 {len(self.plan.errors)} 条异常")
+                lines.append(f"  ... 共 {len(self.plan.errors)} 条异常（导出 .log 可查看全部）")
             lines.append("")
         if self.plan.file_plans:
             lines.append("【待写入文件清单】")
@@ -225,6 +403,7 @@ class ExcelImportPreviewDialog(QDialog):
             lines.append("没有需要写入的文件。")
         self.details.setPlainText("\n".join(lines))
         self.ok_button.setEnabled(bool(self.plan.file_plans))
+        self.export_err_log_btn.setHidden(not bool(self.plan.errors))
 
 
 def _format_bytes(size_bytes: int) -> str:
@@ -602,16 +781,16 @@ class WorkshopPage(QWidget):
             tooltip="将已勾选项目（未勾选则用当前选中行）送入“人工汉化”页逐份编辑",
         )
         self.export_excel_btn = make_button(
-            "导出 Excel…",
+            "导出 Excel / JSON…",
             self.export_excel,
             icon=FluentIcon.DOWNLOAD,
-            tooltip="将勾选或筛选项目导出为 .xlsx，可自选导出列与条目范围",
+            tooltip="导出为 Excel（适合人工表格查看编辑）或分组 JSON（推荐直接丢给 AI 翻译，内置详细规则与分卷拆分）",
         )
         self.import_excel_btn = make_button(
-            "导入 Excel…",
+            "导入 Excel / JSON…",
             self.import_excel,
             icon=FluentIcon.FOLDER_ADD,
-            tooltip="读取编辑好的 .xlsx 文件，校验后批量写回 Schinese.dat（覆盖前自动备份）",
+            tooltip="支持导入 Excel (.xlsx) 或一次多选多个分组 JSON (.json) 分卷，校验后批量写回 Schinese.dat（覆盖前自动备份）",
         )
         self.export_pack_btn = make_button(
             "导出纯汉化包…",
@@ -668,7 +847,7 @@ class WorkshopPage(QWidget):
         self.folder_tree.setBorderRadius(8)
         disable_smooth_scroll(self.folder_tree)
         self.folder_tree.setHeaderLabels(("目录树（已译/总数）",))
-        self.folder_tree.setAlternatingRowColors(True)
+        self.folder_tree.setAlternatingRowColors(False)
         self.folder_tree.currentItemChanged.connect(self._on_folder_selected)
 
         tree_card = make_card()
@@ -688,7 +867,7 @@ class WorkshopPage(QWidget):
         disable_smooth_scroll(self.table)
         self.table.setHorizontalHeaderLabels(("选择", "English.dat 相对路径", "翻译状态", "进度"))
         self.table.verticalHeader().setVisible(False)
-        self.table.setAlternatingRowColors(True)
+        self.table.setAlternatingRowColors(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         header = self.table.horizontalHeader()
@@ -820,7 +999,14 @@ class WorkshopPage(QWidget):
         def _fail(message: str) -> None:
             self.loading_banner.finish()
             self._set_busy(False)
-            QMessageBox.warning(self, "扫描失败", message)
+            show_error_dialog(
+                self,
+                "目录扫描失败",
+                message,
+                context={"目标父文件夹": str(root)},
+                tb_text=consume_last_background_traceback(),
+                area="WorkshopScan",
+            )
 
         def _cancelled() -> None:
             self.loading_banner.finish()
@@ -1151,21 +1337,72 @@ class WorkshopPage(QWidget):
             QMessageBox.information(self, "没有可导出项", "当前筛选列表为空，且没有勾选项目。")
             return
 
+        last_fmt = str(self._settings.value("workshop/export_format", "json"))
         dialog = ExcelExportDialog(
             self,
             checked_count=len(checked),
             visible_count=len(self._visible_entries),
             has_review_context=bool(self._comparison_differences),
+            default_format=last_fmt,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+
+        fmt = dialog.selected_format()
+        self._settings.setValue("workshop/export_format", fmt)
+        self._settings.sync()
+        target_entries = checked if dialog.selected_scope() == "checked" else self._visible_entries
+        base_dir = self._root.parent if self._root else Path.cwd()
+        stem = self._root.name if self._root and self._root.name else "unturned_localization"
+
+        if fmt == "json":
+            default_name = str(base_dir / f"{stem}_zh.json")
+            save_path, _ = QFileDialog.getSaveFileName(self, "导出分组 JSON 文件（推荐给 AI 翻译）", default_name, "分组 JSON (*.json)")
+            if not save_path:
+                return
+            try:
+                jres = export_entries_to_json(
+                    target_entries,
+                    Path(save_path),
+                    row_filter=dialog.selected_row_filter(),
+                    differences=self._comparison_differences,
+                    include_rules=dialog.include_json_rules(),
+                    include_item_id=dialog.include_json_item_id(),
+                    include_review_context=dialog.include_json_review_context(),
+                    split_max_entries=dialog.selected_json_split(),
+                )
+            except (OSError, ValueError) as exc:
+                show_error_dialog(
+                    self,
+                    "导出分组 JSON 失败",
+                    str(exc),
+                    context={"输出路径": save_path, "导出文件数": len(target_entries)},
+                    exc=exc,
+                    area="WorkshopExportJson",
+                )
+                return
+
+            if len(jres.output_paths) == 1:
+                loc_text = str(jres.output_paths[0])
+            else:
+                preview = "\n".join(str(p) for p in jres.output_paths[:6])
+                if len(jres.output_paths) > 6:
+                    preview += f"\n... 共 {len(jres.output_paths)} 个分卷文件"
+                loc_text = f"共拆分 {len(jres.output_paths)} 卷：\n{preview}"
+            msg = (
+                f"已导出分组 JSON：{jres.file_count} 个文件、共 {jres.entry_count} 条记录：\n{loc_text}\n\n"
+                f"提示：文件头部已内置详细翻译规则，可直接发送给豆包 / DeepSeek / ChatGPT / Gemini 等 AI 翻译；"
+                f"译完后点击“导入 Excel / JSON…”可一次多选全部分卷导回。"
+            )
+            QMessageBox.information(self, "导出完成", msg)
+            return
+
         columns = dialog.selected_columns()
         if not columns:
             QMessageBox.warning(self, "未选择列", "请至少勾选一个要导出的列。")
             return
 
-        target_entries = checked if dialog.selected_scope() == "checked" else self._visible_entries
-        default_name = str((self._root.parent if self._root else Path.cwd()) / "unturned_localization.xlsx")
+        default_name = str(base_dir / f"{stem}.xlsx")
         save_path, _ = QFileDialog.getSaveFileName(self, "导出 Excel 文件", default_name, "Excel 工作簿 (*.xlsx)")
         if not save_path:
             return
@@ -1178,7 +1415,14 @@ class WorkshopPage(QWidget):
                 review_differences=self._comparison_differences,
             )
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "导出失败", str(exc))
+            show_error_dialog(
+                self,
+                "导出 Excel 失败",
+                str(exc),
+                context={"输出路径": save_path, "导出文件数": len(target_entries)},
+                exc=exc,
+                area="WorkshopExportExcel",
+            )
             return
 
         msg = f"已导出 {result.file_count} 个文件、共 {result.row_count} 条记录到：\n{result.output_path}"
@@ -1188,22 +1432,36 @@ class WorkshopPage(QWidget):
 
     def import_excel(self) -> None:
         if self._root is None or not self._root.is_dir():
-            QMessageBox.information(self, "先选择父文件夹", "请先选择并扫描目标父文件夹，再导入 Excel。")
+            QMessageBox.information(self, "先选择父文件夹", "请先选择并扫描目标父文件夹，再导入译文文件。")
             return
-        xlsx_path, _ = QFileDialog.getOpenFileName(self, "选择要导回的 Excel 文件", str(self._root.parent), "Excel 工作簿 (*.xlsx)")
-        if not xlsx_path:
+        file_paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择要导回的译文文件（支持多选 JSON 分卷或单个 Excel）",
+            str(self._root.parent),
+            "支持的文件 (*.json *.xlsx);;分组 JSON 译文（可多选分卷） (*.json);;Excel 工作簿 (*.xlsx)",
+        )
+        if not file_paths:
+            return
+        selected = [Path(p) for p in file_paths]
+        exts = {p.suffix.lower() for p in selected}
+        if len(exts) > 1:
+            QMessageBox.warning(self, "格式混选", "一次导入请仅选择同一种格式（全部选 .json 分卷，或选择单个 .xlsx）。")
+            return
+        if ".xlsx" in exts and len(selected) > 1:
+            QMessageBox.warning(self, "不支持多选 Excel", "Excel 一次仅支持导入单个 .xlsx 文件；如需分卷批量导入请使用分组 JSON。")
             return
 
-        dialog = ExcelImportPreviewDialog(self, self._root, Path(xlsx_path))
+        dialog = ExcelImportPreviewDialog(self, self._root, selected)
         if dialog.exec() != QDialog.DialogCode.Accepted or dialog.plan is None:
             return
 
         written, failed = apply_xlsx_import(dialog.plan)
         self._refresh_current_entries()
-        note = f"导入完成：成功写入 {written} 个 Schinese.dat，失败 {len(failed)} 个。"
+        fmt_label = "JSON" if ".json" in exts else "Excel"
+        note = f"{fmt_label} 导入完成：成功写入 {written} 个 Schinese.dat，失败 {len(failed)} 个。"
         if failed:
             note += "\n\n失败项：\n" + "\n".join(f"{p}: {e}" for p, e in failed[:5])
-        QMessageBox.information(self, "Excel 导入结果", note)
+        QMessageBox.information(self, f"{fmt_label} 导入结果", note)
 
     def export_schinese_only(self) -> None:
         if self._root is None or not self._root.is_dir():
@@ -1250,7 +1508,14 @@ class WorkshopPage(QWidget):
                 overwrite=overwrite,
             )
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "导出失败", str(exc))
+            show_error_dialog(
+                self,
+                "导出纯汉化包失败",
+                str(exc),
+                context={"父文件夹": str(self._root), "目标路径": str(destination), "输出模式": mode},
+                exc=exc,
+                area="WorkshopExportPack",
+            )
             return
 
         if mode == "zip":

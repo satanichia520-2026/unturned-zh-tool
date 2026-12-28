@@ -9,7 +9,6 @@ import math
 from PySide6.QtCore import QPointF, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
@@ -17,6 +16,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import CheckBox
 
 from .core.unity_assets import AssetPreviewData
 from .ui_style import is_dark_mode, make_button
@@ -386,7 +386,7 @@ class Model3DPreviewPanel(QWidget):
         ctrl_row = QHBoxLayout()
         ctrl_row.setContentsMargins(0, 0, 0, 0)
         ctrl_row.setSpacing(6)
-        self.auto_rotate_check = QCheckBox("旋转")
+        self.auto_rotate_check = CheckBox("旋转")
         self.auto_rotate_check.setChecked(True)
         self.auto_rotate_check.toggled.connect(self._on_auto_rotate_toggled)
         self.reset_btn = make_button("重置视角", self._reset_camera, variant="subtle")

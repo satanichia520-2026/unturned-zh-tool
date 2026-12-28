@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStackedWidget,
     QTableWidgetItem,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +30,7 @@ from qfluentwidgets import FluentIcon, LineEdit, TableWidget, TogglePushButton
 from .async_worker import BackgroundTaskRunner, LoadingBanner
 from .core.comparison import FileDifference
 from .core.dat import read_dat
+from .core.diagnostics import consume_last_background_traceback
 from .core.export import preview_save, save_schinese
 from .core.icons import (
     detect_icon_category,
@@ -46,6 +46,7 @@ from .core.key_comparison import KeyChange, KeyDifference, compare_keys
 from .core.steam import default_icons_save_dir
 from .core.unity_assets import resolve_asset_preview
 from .core.workshop import scan_workshop_entries
+from .error_dialog import show_error_dialog
 from .icon_renderer import get_shared_icon_renderer, prepare_icon_render
 from .model_viewer import Model3DPreviewPanel
 from .ui_style import FlowLayout, disable_smooth_scroll, make_button, make_card, theme_brush
@@ -133,9 +134,10 @@ class ManualPage(QWidget):
         self.path_settings.setLayout(path_form)
         self.path_settings.setHidden(True)
 
-        self.path_toggle = QToolButton()
-        self.path_toggle.setText("文件路径设置 ▸")
+        self.path_toggle = TogglePushButton("文件路径设置 ▸")
         self.path_toggle.setCheckable(True)
+        self.path_toggle.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.path_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.path_toggle.toggled.connect(self._toggle_paths)
 
         # Responsive FlowLayout toolbar
@@ -184,7 +186,7 @@ class ManualPage(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.entries.verticalHeader().setVisible(False)
-        self.entries.setAlternatingRowColors(True)
+        self.entries.setAlternatingRowColors(False)
         self.entries.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.entries.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.entries.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -408,7 +410,7 @@ class ManualPage(QWidget):
         self.btn_mode_3d.setToolTip(f"显示从 .masterbundle / .unity3d 解析的 3D 模型{toggle_hint}")
         self.btn_mode_2d.setToolTip(f"显示本地 Icons 目录中对应物品 ID 的 2D 图片{toggle_hint}")
 
-    def _path_row(self, field: QLineEdit, browse) -> QWidget:
+    def _path_row(self, field: LineEdit, browse) -> QWidget:
         widget = QWidget()
         layout = QHBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -515,7 +517,14 @@ class ManualPage(QWidget):
             self.loading_banner.finish()
             self.open_folder_button.setEnabled(True)
             self.open_folder_button.setText("打开文件夹…")
-            QMessageBox.warning(self, "无法打开文件夹", message)
+            show_error_dialog(
+                self,
+                "无法打开文件夹",
+                message,
+                context={"目标文件夹": str(root)},
+                tb_text=consume_last_background_traceback(),
+                area="ManualPage",
+            )
 
         def _cancelled() -> None:
             self.loading_banner.finish()
@@ -594,7 +603,14 @@ class ManualPage(QWidget):
             if chinese_doc and chinese_doc.duplicate_keys:
                 raise ValueError(f"现有 Schinese.dat 含重复键（{', '.join(chinese_doc.duplicate_keys)}），需先人工修复。")
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "无法打开文件", f"{item.relative_path}\n{exc}")
+            show_error_dialog(
+                self,
+                "无法打开文件",
+                f"{item.relative_path}\n{exc}",
+                context={"相对路径": str(item.relative_path), "完整路径": str(source)},
+                exc=exc,
+                area="ManualPage",
+            )
             return False
 
         review_map: dict[str, KeyDifference] = {}
@@ -919,7 +935,27 @@ class ManualPage(QWidget):
                 keep_extra_keys=True,
             )
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "无法保存 Schinese.dat", str(exc))
+            file_label = (
+                str(self._queue[self._queue_index].relative_path)
+                if 0 <= self._queue_index < len(self._queue)
+                else str(self._active_source)
+            )
+            cur_row = self.entries.currentRow()
+            cur_key = self.entries.item(cur_row, 0).text() if cur_row >= 0 and self.entries.item(cur_row, 0) else ""
+            show_error_dialog(
+                self,
+                "无法保存 Schinese.dat",
+                f"文件：{file_label}\n\n{exc}",
+                context={
+                    "相对路径": file_label,
+                    "English.dat": str(self._active_source),
+                    "目标文件": str(self._active_source.with_name("Schinese.dat")),
+                    "当前选中键": cur_key,
+                    "队列位置": f"{self._queue_index + 1}/{len(self._queue)}" if self._queue else "单文件",
+                },
+                exc=exc,
+                area="ManualSave",
+            )
             return False
 
         self._dirty = False
@@ -934,9 +970,16 @@ class ManualPage(QWidget):
     def _confirm_unsaved_before_switch(self) -> bool:
         if not self._dirty:
             return True
+        file_label = (
+            str(self._queue[self._queue_index].relative_path)
+            if 0 <= self._queue_index < len(self._queue)
+            else (self._active_source.name if self._active_source else "当前文件")
+        )
         box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("有未保存的修改")
-        box.setText("当前文件的中文译文尚未写入 Schinese.dat，是否先保存？")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"「{file_label}」的中文译文尚未写入 Schinese.dat，是否先保存？")
         save_btn = box.addButton("保存并继续", QMessageBox.ButtonRole.AcceptRole)
         discard_btn = box.addButton("放弃修改", QMessageBox.ButtonRole.DestructiveRole)
         box.addButton("取消", QMessageBox.ButtonRole.RejectRole)

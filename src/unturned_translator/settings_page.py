@@ -32,6 +32,12 @@ from qfluentwidgets import (
 
 from . import __version__
 from .async_worker import BackgroundTaskRunner
+from .core.diagnostics import (
+    build_diagnostic_report,
+    consume_last_background_traceback,
+    default_export_log_filename,
+    export_diagnostic_log,
+)
 from .core.steam import (
     detect_unturned_paths,
     validate_game_path,
@@ -39,6 +45,7 @@ from .core.steam import (
     validate_workshop_path,
 )
 from .core.updater import UpdateInfo, check_latest_release
+from .error_dialog import show_error_dialog
 from .shortcuts import (
     SHORTCUT_GROUPS,
     SHORTCUT_SPECS,
@@ -682,6 +689,14 @@ class SettingsPage(QWidget):
                 icon=FluentIcon.LINK,
             )
         )
+        self.export_log_btn = make_button(
+            "导出诊断日志…",
+            self.export_diagnostics_log,
+            variant="subtle",
+            icon=FluentIcon.DOCUMENT,
+            tooltip="导出软件环境信息与最近运行日志 (.log)，反馈问题时可直接发给开发者",
+        )
+        link_buttons.addWidget(self.export_log_btn)
         link_buttons.addStretch(1)
 
         vbox.addWidget(hero)
@@ -993,17 +1008,61 @@ class SettingsPage(QWidget):
             self.check_update_btn.setEnabled(True)
             self.check_update_btn.setText("检查新版本")
             self.update_status_label.setText(f"检查失败：{message}")
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("检查新版本失败")
-            box.setText(f"{message}\n\n也可以直接点击下方按钮在浏览器中手动查看最新版本。")
-            open_btn = box.addButton("打开 Release 页面", QMessageBox.ButtonRole.ActionRole)
-            box.addButton("关闭", QMessageBox.ButtonRole.AcceptRole)
-            box.exec()
-            if box.clickedButton() is open_btn:
-                QDesktopServices.openUrl(QUrl(RELEASES_URL))
+            show_error_dialog(
+                self,
+                "检查新版本失败",
+                message,
+                context={"目标地址": RELEASES_URL},
+                tb_text=consume_last_background_traceback(),
+                area="UpdateCheck",
+                extra_action_text="打开 Release 页面",
+                extra_action_url=RELEASES_URL,
+            )
 
         self._update_runner.start(_work, on_finished=_done, on_failed=_fail)
+
+    def export_diagnostics_log(self) -> None:
+        default_dir = Path.home() / "Desktop"
+        if not default_dir.is_dir():
+            default_dir = Path.cwd()
+        default_path = str(default_dir / default_export_log_filename("unturned-zh-diagnostics"))
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出软件诊断日志 (.log)",
+            default_path,
+            "日志文件 (*.log);;文本文件 (*.txt)",
+        )
+        if not save_path:
+            return
+        report = build_diagnostic_report(
+            title="用户手动导出的软件诊断日志",
+            summary="包含软件运行环境、当前路径配置概览与最近运行日志（已自动脱敏本机用户名路径）。",
+            context={
+                "外观模式": self._theme.mode,
+                "游戏本体路径": self.game_path() or "未配置",
+                "创意工坊路径": self.workshop_path() or "未配置",
+                "图标保存目录": self.icons_path() or "默认",
+                "3D 预览开关": self.preview_3d_enabled(),
+                "2D 图标开关": self.preview_icons_enabled(),
+            },
+            include_recent_logs=True,
+            sanitize=True,
+        )
+        try:
+            out = export_diagnostic_log(Path(save_path), report)
+        except OSError as exc:
+            show_error_dialog(self, "导出诊断日志失败", str(exc), exc=exc, area="Settings")
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("诊断日志已导出")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"已导出诊断日志至：\n{out}\n\n反馈问题时可直接将该 .log 文件发给开发者。")
+        open_btn = box.addButton("打开所在文件夹", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(out.parent)))
 
     def wait_for_update_check(self, timeout_ms: int = 5000) -> bool:
         return self._update_runner.wait_until_idle(timeout_ms)
