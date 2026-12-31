@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 import os
 from pathlib import Path
 import shutil
-import tempfile
-from typing import TYPE_CHECKING, Callable
+from typing import Callable
 import zipfile
 
-from . import _SKIP_DIRS, OperationCancelled, fast_find_files
+from . import (
+    _SKIP_DIRS,
+    OperationCancelled,
+    atomic_write_with_temp_path,
+    fast_find_files,
+    parallel_map_ordered,
+)
 from .dat import read_dat
-
-if TYPE_CHECKING:
-    from .map_locations import MapNodeFileInfo
 
 
 class TranslationStatus(StrEnum):
@@ -213,53 +215,39 @@ def scan_workshop_entries(
     if progress_cb is not None:
         progress_cb(0, 0, "正在遍历目录查找 English.dat…")
     pairs = _fast_find_english_pairs(root, cancel_check=cancel_check)
-    total = len(pairs)
-    if total == 0:
+    if not pairs:
         return []
+    return parallel_map_ordered(
+        pairs,
+        lambda pair: inspect_workshop_file(pair[0], pair[0].relative_to(root), chinese_path=pair[1]),
+        threshold=48,
+        chunk_size=32,
+        progress_cb=progress_cb,
+        progress_message=lambda done, total: f"正在解析翻译状态：{done} / {total}",
+        cancel_check=cancel_check,
+        cancel_message="已取消扫描",
+        sequential_progress_step=20,
+    )
 
-    if total < 48:
-        entries: list[WorkshopEntry] = []
-        for idx, (source, zh_path) in enumerate(pairs, 1):
-            if cancel_check is not None and (idx & 15) == 0 and cancel_check():
-                raise OperationCancelled("已取消扫描")
-            entries.append(inspect_workshop_file(source, source.relative_to(root), chinese_path=zh_path))
-            if progress_cb is not None and (idx == total or idx % 20 == 0):
-                progress_cb(idx, total, f"正在解析翻译状态：{idx} / {total}")
-        return entries
 
-    # Parallel small-file reading significantly improves cold NTFS / AV-scanned throughput on Windows
-    workers = min(8, max(2, os.cpu_count() or 4))
-    chunk_size = 32
-    chunks = [pairs[i : i + chunk_size] for i in range(0, total, chunk_size)]
-    ordered_chunks: list[list[WorkshopEntry] | None] = [None] * len(chunks)
-
-    def _process_chunk(chunk_idx: int, chunk: list[tuple[Path, Path | None]]) -> tuple[int, list[WorkshopEntry]]:
-        out: list[WorkshopEntry] = []
-        for i, (src, zh) in enumerate(chunk):
-            if cancel_check is not None and (i & 7) == 0 and cancel_check():
-                raise OperationCancelled("已取消扫描")
-            out.append(inspect_workshop_file(src, src.relative_to(root), chinese_path=zh))
-        return chunk_idx, out
-
-    done = 0
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_process_chunk, idx, ch) for idx, ch in enumerate(chunks)]
-        for fut in as_completed(futures):
-            if cancel_check is not None and cancel_check():
-                for pending in futures:
-                    pending.cancel()
-                raise OperationCancelled("已取消扫描")
-            cidx, res = fut.result()
-            ordered_chunks[cidx] = res
-            done += len(res)
-            if progress_cb is not None:
-                progress_cb(done, total, f"正在解析翻译状态：{done} / {total}")
-
-    entries = []
-    for part in ordered_chunks:
-        if part:
-            entries.extend(part)
-    return entries
+def refresh_workshop_entries(
+    entries: Sequence[WorkshopEntry],
+    *,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> list[WorkshopEntry]:
+    """Re-inspect an existing list of WorkshopEntry items in parallel without re-walking disk."""
+    return parallel_map_ordered(
+        entries,
+        lambda entry: inspect_workshop_file(entry.source, entry.relative_path),
+        threshold=48,
+        chunk_size=32,
+        progress_cb=progress_cb,
+        progress_message=lambda done, total: f"正在刷新翻译状态：{done} / {total}",
+        cancel_check=cancel_check,
+        cancel_message="已取消刷新",
+        sequential_progress_step=20,
+    )
 
 
 def find_schinese_files(
@@ -320,7 +308,6 @@ class SchineseExportResult:
     overwritten_count: int
     skipped_existing_count: int
     total_bytes: int
-    map_node_count: int = 0
     errors: tuple[tuple[Path, str], ...] = ()
 
     @property
@@ -444,36 +431,26 @@ def collect_schinese_export_items(
     )
 
 
-def _is_allowed_map_node_file(path: Path) -> bool:
-    name_lower = path.name.lower()
-    if name_lower == "level.hierarchy":
-        return True
-    if name_lower == "nodes.dat" and path.parent.name.lower() == "environment":
-        return True
-    return False
-
-
 def export_schinese_pack(
     source_root: Path,
     items: list[SchineseExportItem] | tuple[SchineseExportItem, ...],
     destination: Path,
     *,
-    extra_map_files: list[MapNodeFileInfo] | tuple[MapNodeFileInfo, ...] = (),
     mode: str = "folder",
     wrap_with_root_name: bool = True,
     overwrite: bool = True,
 ) -> SchineseExportResult:
-    """Export Schinese.dat files (and optional opted-in map node files) preserving directory structure."""
+    """Export Schinese.dat files exclusively, preserving original directory structure."""
     if mode not in {"folder", "zip"}:
         raise ValueError(f"不支持的导出模式：{mode}")
-    if not items and not extra_map_files:
-        raise ValueError("没有可导出的 Schinese.dat 或地图节点文件。")
+    if not items:
+        raise ValueError("没有可导出的 Schinese.dat 文件。")
 
     src_root = Path(source_root).resolve()
     if not src_root.is_dir():
         raise ValueError(f"源父文件夹不存在：{source_root}")
 
-    validated: list[tuple[Path, Path, bool]] = []
+    validated: list[tuple[Path, Path]] = []
     seen_sources: set[Path] = set()
 
     for item in items:
@@ -489,24 +466,7 @@ def export_schinese_pack(
         if not src_file.is_file() or src_file in seen_sources:
             continue
         seen_sources.add(src_file)
-        validated.append((src_file, item.relative_path, False))
-
-    for mf in extra_map_files:
-        src_file = Path(mf.source).resolve()
-        if not _is_allowed_map_node_file(src_file):
-            raise ValueError(
-                f"安全拦截：附带地图节点仅允许 Level.hierarchy 或 Environment/Nodes.dat（收到 {mf.source.name}）。"
-            )
-        try:
-            src_file.relative_to(src_root)
-        except ValueError as exc:
-            raise ValueError(f"安全拦截：地图节点文件超出父文件夹范围：{mf.source}") from exc
-        if mf.relative_path.is_absolute() or ".." in mf.relative_path.parts:
-            raise ValueError(f"安全拦截：非法的地图节点相对路径：{mf.relative_path}")
-        if not src_file.is_file() or src_file in seen_sources:
-            continue
-        seen_sources.add(src_file)
-        validated.append((src_file, mf.relative_path, True))
+        validated.append((src_file, item.relative_path))
 
     if not validated:
         raise ValueError("没有可导出的有效文件。")
@@ -526,11 +486,10 @@ def export_schinese_pack(
         created = 0
         overwritten = 0
         skipped_existing = 0
-        map_node_written = 0
         total_bytes = 0
         errors: list[tuple[Path, str]] = []
 
-        for src_file, rel_path, is_map_node in validated:
+        for src_file, rel_path in validated:
             dest_file = target_root / rel_path
             try:
                 dest_resolved = dest_file.resolve()
@@ -547,8 +506,6 @@ def export_schinese_pack(
                     overwritten += 1
                 else:
                     created += 1
-                if is_map_node:
-                    map_node_written += 1
                 total_bytes += src_file.stat().st_size
             except (OSError, ValueError) as exc:
                 errors.append((rel_path, str(exc)))
@@ -560,7 +517,6 @@ def export_schinese_pack(
             overwritten_count=overwritten,
             skipped_existing_count=skipped_existing,
             total_bytes=total_bytes,
-            map_node_count=map_node_written,
             errors=tuple(errors),
         )
 
@@ -568,33 +524,20 @@ def export_schinese_pack(
     zip_path = Path(destination)
     if zip_path.suffix.lower() != ".zip":
         zip_path = zip_path.with_suffix(".zip")
-    if zip_path.exists() and not overwrite:
-        raise FileExistsError(f"目标压缩包已存在：{zip_path}")
-    zip_path.parent.mkdir(parents=True, exist_ok=True)
 
     created = 0
-    map_node_written = 0
     total_bytes = 0
-    temporary: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=zip_path.parent,
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            temporary = tmp_file.name
-        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for src_file, rel_path, is_map_node in validated:
+
+    def _write_zip(tmp_path: Path) -> None:
+        nonlocal created, total_bytes
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for src_file, rel_path in validated:
                 arc_rel = (Path(root_folder_name) / rel_path) if wrap_with_root_name else rel_path
                 zf.write(src_file, arcname=arc_rel.as_posix())
                 created += 1
-                if is_map_node:
-                    map_node_written += 1
                 total_bytes += src_file.stat().st_size
-        os.replace(temporary, zip_path)
-    finally:
-        if temporary and os.path.exists(temporary):
-            os.unlink(temporary)
+
+    atomic_write_with_temp_path(zip_path, _write_zip, backup=False, overwrite=overwrite)
 
     return SchineseExportResult(
         output_path=zip_path,
@@ -603,5 +546,4 @@ def export_schinese_pack(
         overwritten_count=0,
         skipped_existing_count=0,
         total_bytes=total_bytes,
-        map_node_count=map_node_written,
     )

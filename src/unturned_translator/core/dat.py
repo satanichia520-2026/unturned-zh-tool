@@ -51,14 +51,28 @@ class DatDocument:
         return "；".join(parts)
 
 
-def _unescape(text: str) -> str:
+def unescape_dat_text(text: str) -> str:
+    """Unescape quotes and backslashes inside quoted Unturned DAT tokens."""
     return text.replace(r'\"', '"').replace(r'\\', '\\')
 
 
-def read_dat(path: Path) -> DatDocument:
-    """Read flat localization entries; asset metadata is outside this reader's scope."""
+def extract_dat_line_key(line: str) -> str | None:
+    """Return the localization key declared on a single DAT line, or None for blanks/comments."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("//"):
+        return None
+    match = _ENTRY.fullmatch(line)
+    if match is None:
+        return None
+    return unescape_dat_text(match.group(1)) if match.group(1) is not None else match.group(2)
+
+
+_unescape = unescape_dat_text
+
+
+def parse_dat_bytes(path: Path, data: bytes) -> DatDocument:
+    """Parse raw UTF-8 DAT bytes into a DatDocument without re-reading disk."""
     path = Path(path)
-    data = path.read_bytes()
     has_bom = data.startswith(b"\xef\xbb\xbf")
     try:
         content = data.decode("utf-8-sig")
@@ -101,3 +115,9 @@ def read_dat(path: Path) -> DatDocument:
         seen.add(folded)
         entries.append(DatEntry(key, value, line_number))
     return DatDocument(path, tuple(entries), tuple(duplicates), has_bom, newline)
+
+
+def read_dat(path: Path) -> DatDocument:
+    """Read flat localization entries; asset metadata is outside this reader's scope."""
+    path = Path(path)
+    return parse_dat_bytes(path, path.read_bytes())

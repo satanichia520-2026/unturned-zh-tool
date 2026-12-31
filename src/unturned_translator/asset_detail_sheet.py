@@ -5,10 +5,9 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRect, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRect, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication,
     QButtonGroup,
     QFrame,
     QGridLayout,
@@ -34,7 +33,7 @@ from qfluentwidgets import (
     TreeWidget,
 )
 
-from .async_worker import BackgroundTaskRunner
+from .asset_media import IconLibrary, SingleAssetMediaLoader
 from .core.assets import (
     RARITY_LABELS,
     AssetCatalog,
@@ -44,12 +43,18 @@ from .core.assets import (
     structured_attributes,
     unturned_richtext_to_html,
 )
-from .core.icons import detect_icon_category, find_icon_for_asset, icon_save_path, normalize_guid
-from .core.unity_assets import resolve_asset_preview
-from .icon_renderer import get_shared_icon_renderer, prepare_icon_render
-from .manual_page import ImagePreview
-from .model_viewer import Model3DPreviewPanel
-from .ui_style import FlowLayout, disable_smooth_scroll, is_dark_mode, make_button, make_card, theme_brush
+from .core.icons import detect_icon_category
+from .model_viewer import ImagePreview, Model3DPreviewPanel
+from .ui_style import (
+    FlowLayout,
+    disable_smooth_scroll,
+    get_active_palette,
+    is_dark_mode,
+    make_button,
+    make_card,
+    monospace_font,
+    theme_brush,
+)
 
 
 class AssetDetailSheet(QWidget):
@@ -74,21 +79,17 @@ class AssetDetailSheet(QWidget):
         self._preview_3d_enabled = True
         self._preview_icons_enabled = True
         self._preferred_preview_tab = "3d"
-        self._icon_lookup: dict[int, Path] = {}
-        self._icon_by_cat: dict[tuple[str, int], Path] = {}
-        self._icon_by_guid: dict[str, Path] = {}
-        self._icons_root: Path | None = None
+        self._icon_library = IconLibrary()
         self._game_root: Path | None = None
         self._workshop_root: Path | None = None
 
-        self._asset_runner = BackgroundTaskRunner(self)
-        self._asset_req_seq = 0
+        self._media_loader = SingleAssetMediaLoader(self)
+        self._media_loader.loaded.connect(self._on_media_loaded)
+        self._media_loader.failed.connect(self._on_media_failed)
+        self._active_media_req_id = 0
+        self._active_media_ctx: tuple[AssetRecord | None, str] = (None, "")
         self._tab_dirty: list[bool] = [True, True, True, True]
         self._pix_cache: OrderedDict[Path, QPixmap] = OrderedDict()
-        self._pending_3d_launch = None
-        self._preview_debounce = QTimer(self)
-        self._preview_debounce.setSingleShot(True)
-        self._preview_debounce.timeout.connect(self._fire_pending_3d_launch)
 
         # Sheet panel that slides vertically inside this full-parent overlay
         self.sheet = QFrame(self)
@@ -113,9 +114,11 @@ class AssetDetailSheet(QWidget):
         header_row.setSpacing(8)
         self.back_btn = TransparentToolButton(FluentIcon.LEFT_ARROW, self)
         self.back_btn.setToolTip("返回上一个查看的资产")
+        self.back_btn.setAccessibleName("返回上一个资产")
         self.back_btn.clicked.connect(self._go_back)
         self.forward_btn = TransparentToolButton(FluentIcon.RIGHT_ARROW, self)
         self.forward_btn.setToolTip("前进到下一个资产")
+        self.forward_btn.setAccessibleName("前进到下一个资产")
         self.forward_btn.clicked.connect(self._go_forward)
 
         self.title_label = QLabel("资产详情")
@@ -130,7 +133,7 @@ class AssetDetailSheet(QWidget):
         title_col.addWidget(self.subtitle_label)
 
         self.id_badge = QLabel("")
-        self.id_badge.setObjectName("accentBadge")
+        self.id_badge.setObjectName("tintedBadge")
         self.type_badge = QLabel("")
         self.type_badge.setObjectName("statusPill")
         self.origin_badge = QLabel("")
@@ -292,6 +295,7 @@ class AssetDetailSheet(QWidget):
         self.raw_zh_radio = RadioButton("Schinese.dat")
         self.raw_text = QPlainTextEdit()
         self.raw_text.setReadOnly(True)
+        self.raw_text.setFont(monospace_font())
         for r in (self.raw_asset_radio, self.raw_en_radio, self.raw_zh_radio):
             self._raw_group.addButton(r)
             raw_bar.addWidget(r)
@@ -344,9 +348,6 @@ class AssetDetailSheet(QWidget):
         self._anim.setDuration(150)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.finished.connect(self._on_anim_finished)
-
-        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        self._esc_shortcut.activated.connect(self.slide_close)
         self.hide()
 
     # --- Public API ---
@@ -355,8 +356,9 @@ class AssetDetailSheet(QWidget):
         *,
         enable_3d: bool,
         enable_icons: bool,
-        icon_lookup: dict[int, Path],
         game_root: Path | None,
+        icon_library: IconLibrary | None = None,
+        icon_lookup: dict[int, Path] | None = None,
         icon_by_cat: dict[tuple[str, int], Path] | None = None,
         icon_by_guid: dict[str, Path] | None = None,
         icons_root: Path | None = None,
@@ -364,10 +366,16 @@ class AssetDetailSheet(QWidget):
     ) -> None:
         self._preview_3d_enabled = enable_3d
         self._preview_icons_enabled = enable_icons
-        self._icon_lookup = icon_lookup
-        self._icon_by_cat = icon_by_cat if icon_by_cat is not None else {}
-        self._icon_by_guid = icon_by_guid if icon_by_guid is not None else {}
-        self._icons_root = icons_root
+        if icon_library is not None:
+            self._icon_library = icon_library
+        else:
+            lib = IconLibrary()
+            if icons_root is not None:
+                lib._root = Path(icons_root)
+            lib.by_guid = dict(icon_by_guid) if icon_by_guid is not None else {}
+            lib.by_cat = dict(icon_by_cat) if icon_by_cat is not None else {}
+            lib.flat = dict(icon_lookup) if icon_lookup is not None else {}
+            self._icon_library = lib
         self._game_root = game_root
         self._workshop_root = workshop_root
         self._apply_preview_visibility()
@@ -376,9 +384,12 @@ class AssetDetailSheet(QWidget):
 
     def refresh_theme(self) -> None:
         self.model_viewer.refresh_theme()
+        self.raw_text.setFont(monospace_font())
         self._tab_dirty[0] = True
-        if self._is_open and self._record is not None and self.detail_tabs.currentIndex() == 0:
-            self._ensure_tab_populated(0)
+        self._tab_dirty[1] = True
+        if self._is_open and self._record is not None:
+            self._render_description()
+            self._ensure_tab_populated(self.detail_tabs.currentIndex())
         self.update()
 
     def open_asset(self, catalog: AssetCatalog, record: AssetRecord, *, push_history: bool = True) -> None:
@@ -431,6 +442,10 @@ class AssetDetailSheet(QWidget):
         if self._is_open:
             self._ensure_tab_populated(self.detail_tabs.currentIndex())
 
+    @property
+    def is_open(self) -> bool:
+        return self._is_open and not self._closing
+
     def sync_geometry_to_parent(self) -> None:
         parent = self.parentWidget()
         if parent is None:
@@ -473,9 +488,8 @@ class AssetDetailSheet(QWidget):
     def slide_close(self) -> None:
         if not self._is_open:
             return
-        self._preview_debounce.stop()
-        self._pending_3d_launch = None
-        self._asset_req_seq += 1
+        self._media_loader.cancel_pending()
+        self._active_media_req_id += 1
         self._closing = True
         self._anim.stop()
         self._anim.setStartValue(self.sheet.geometry())
@@ -488,8 +502,6 @@ class AssetDetailSheet(QWidget):
             self._is_open = False
             self.hide()
             self.model_viewer.show_message("未加载 3D 资产")
-        elif self._pending_3d_launch is not None and not self._preview_debounce.isActive():
-            self._fire_pending_3d_launch()
 
     def _toggle_expand(self) -> None:
         self._expanded = not self._expanded
@@ -512,9 +524,7 @@ class AssetDetailSheet(QWidget):
         super().mousePressEvent(event)
 
     def stop_workers(self) -> None:
-        self._preview_debounce.stop()
-        self._pending_3d_launch = None
-        self._asset_runner.stop_and_wait(2000)
+        self._media_loader.stop_and_wait(2000)
 
     # --- History navigation ---
     def _update_nav_buttons(self) -> None:
@@ -567,6 +577,7 @@ class AssetDetailSheet(QWidget):
     def _refresh_header_and_description(self, rec: AssetRecord) -> None:
         self.rarity_bar.setStyleSheet(f"background: {rec.rarity_color}; border-top-left-radius: 9px; border-top-right-radius: 9px;")
         self.title_label.setText(rec.display_name)
+        self.title_label.setToolTip(rec.display_name)
         sub_parts: list[str] = []
         if rec.chinese_name and rec.english_name and rec.chinese_name != rec.english_name:
             sub_parts.append(rec.english_name)
@@ -575,7 +586,10 @@ class AssetDetailSheet(QWidget):
         if rec.size_x and rec.size_y:
             sub_parts.append(f"占格 {rec.size_x}×{rec.size_y}")
         sub_parts.append(rec.relative_path.as_posix())
-        self.subtitle_label.setText("  ·  ".join(sub_parts))
+        full_sub = "  ·  ".join(sub_parts)
+        elided_sub = self.subtitle_label.fontMetrics().elidedText(full_sub, Qt.TextElideMode.ElideMiddle, 520)
+        self.subtitle_label.setText(elided_sub)
+        self.subtitle_label.setToolTip(full_sub)
 
         self.id_badge.setText(f"ID {rec.asset_id}" if rec.asset_id is not None else "无数字 ID")
         self.type_badge.setText(rec.type_label)
@@ -648,6 +662,10 @@ class AssetDetailSheet(QWidget):
         self._apply_preview_visibility()
         self._load_preview_for(rec)
         self._tab_dirty = [True, True, True, True]
+        self.recipe_scroll.verticalScrollBar().setValue(0)
+        self.attr_table.verticalScrollBar().setValue(0)
+        self.raw_text.verticalScrollBar().setValue(0)
+        self.ref_table.verticalScrollBar().setValue(0)
         self._ensure_tab_populated(self.detail_tabs.currentIndex())
 
     def _apply_preview_visibility(self) -> None:
@@ -668,6 +686,12 @@ class AssetDetailSheet(QWidget):
         else:
             self.preview_stack.setCurrentIndex(1)
 
+    def toggle_preview_mode(self) -> bool:
+        if not self.is_open or not (self.btn_3d.isVisible() and self.btn_2d.isVisible()):
+            return False
+        self._switch_preview("2d" if self._preferred_preview_tab == "3d" else "3d")
+        return True
+
     def _switch_preview(self, tab: str) -> None:
         self._preferred_preview_tab = "2d" if tab == "2d" else "3d"
         self.preview_stack.setCurrentIndex(1 if self._preferred_preview_tab == "2d" else 0)
@@ -686,12 +710,6 @@ class AssetDetailSheet(QWidget):
         if rec is not None and rec.folder.is_dir():
             return rec.folder
         return None
-
-    def _fire_pending_3d_launch(self) -> None:
-        fn = self._pending_3d_launch
-        self._pending_3d_launch = None
-        if fn is not None and self._is_open and not self._closing:
-            fn()
 
     def _get_cached_pixmap(self, path: Path) -> QPixmap:
         cached = self._pix_cache.get(path)
@@ -713,26 +731,17 @@ class AssetDetailSheet(QWidget):
             origin=rec.origin,
         )
 
-        # 2D Icons (check flat GUID save directory first, then legacy fallback)
         self.image_preview.set_source_pixmap(QPixmap())
         self.image_preview.setToolTip("")
         found_2d = False
         if self._preview_icons_enabled:
-            icon_path: Path | None = None
-            if self._icons_root is not None:
-                icon_path = find_icon_for_asset(
-                    self._icons_root,
-                    asset_guid=rec.guid,
-                    category=category,
-                    asset_folder_name=rec.folder.name,
-                    asset_id=rec.asset_id,
-                    asset_path=rec.folder,
-                    by_guid=self._icon_by_guid,
-                    by_cat=self._icon_by_cat,
-                    flat=self._icon_lookup,
-                )
-            elif rec.asset_id is not None:
-                icon_path = self._icon_lookup.get(rec.asset_id)
+            icon_path = self._icon_library.resolve(
+                asset_guid=rec.guid,
+                category=category,
+                asset_folder_name=rec.folder.name,
+                asset_id=rec.asset_id,
+                asset_path=rec.folder,
+            )
             if icon_path and icon_path.is_file():
                 pix = self._get_cached_pixmap(icon_path)
                 if not pix.isNull():
@@ -740,75 +749,56 @@ class AssetDetailSheet(QWidget):
                     self.image_preview.setToolTip(str(icon_path))
                     found_2d = True
 
-        # 3D Asset async (debounced so rapid clicking across assets never queues wasted extractions/GL uploads)
-        self._preview_debounce.stop()
-        self._pending_3d_launch = None
-        self._asset_req_seq += 1
-        req_id = self._asset_req_seq
-        need_render_2d = self._preview_icons_enabled and not found_2d and self._icons_root is not None
+        icons_root = self._icon_library.root
+        need_render_2d = self._preview_icons_enabled and not found_2d and icons_root is not None
         if not self._preview_3d_enabled and not need_render_2d:
+            self._media_loader.cancel_pending()
             self.model_viewer.show_message("已在设置中关闭 3D 模型预览")
             return
 
-        anchor = rec.english_dat or rec.source_dat
-        game_root = self._game_root
-        icons_root = self._icons_root
-        resolver = self._resolve_attachment_from_catalog
         if self._preview_3d_enabled:
             self.model_viewer.show_loading("正在加载 3D 资产…")
         else:
             self.model_viewer.show_message("已在设置中关闭 3D 模型预览")
 
-        def _launch() -> None:
-            if req_id != self._asset_req_seq or not self._is_open or self._closing:
-                return
-
-            def _work(_cb, _cancel):
-                data = resolve_asset_preview(anchor, game_root=game_root, attachment_resolver=resolver)
-                prepared = prepare_icon_render(data) if (need_render_2d and data is not None) else None
-                return data, prepared
-
-            def _done(payload) -> None:
-                if req_id != self._asset_req_seq:
-                    return
-                data, prepared = payload
-                if self._preview_3d_enabled:
-                    self.model_viewer.set_asset(data)
-                if need_render_2d and prepared is not None and icons_root is not None:
-                    dest = icon_save_path(
-                        icons_root,
-                        asset_guid=rec.guid,
-                        asset_folder_name=rec.folder.name,
-                        asset_id=rec.asset_id,
-                        asset_path=rec.folder,
-                        category=category,
-                    )
-                    img = get_shared_icon_renderer().render_prepared_and_queue_save(prepared, dest)
-                    if img is not None and not img.isNull():
-                        pix = QPixmap.fromImage(img)
-                        if not pix.isNull():
-                            self._pix_cache[dest] = pix
-                            self.image_preview.set_source_pixmap(pix)
-                            self.image_preview.setToolTip(f"{dest}（离线自动生成）")
-                        norm_guid = normalize_guid(rec.guid)
-                        if norm_guid:
-                            self._icon_by_guid[norm_guid] = dest
-                        if rec.asset_id is not None and rec.asset_id > 0:
-                            self._icon_by_cat[(category, rec.asset_id)] = dest
-                        self.icon_generated.emit(rec.key, dest)
-
-            def _fail(msg: str) -> None:
-                if req_id != self._asset_req_seq:
-                    return
-                if self._preview_3d_enabled:
-                    self.model_viewer.show_message(f"3D 资产加载失败：{msg}")
-
-            if not self._asset_runner.start(_work, on_finished=_done, on_failed=_fail):
-                QTimer.singleShot(100, _launch)
-
-        self._pending_3d_launch = _launch
+        self._active_media_ctx = (rec, category)
         delay_ms = 165 if not (self._is_open and self.isVisible()) else 120
-        self._preview_debounce.start(delay_ms)
+        self._active_media_req_id = self._media_loader.request(
+            anchor_path=rec.english_dat or rec.source_dat,
+            asset_guid=rec.guid,
+            asset_folder_name=rec.folder.name,
+            asset_id=rec.asset_id,
+            asset_path=rec.folder,
+            category=category,
+            game_root=self._game_root,
+            icons_root=icons_root if need_render_2d else None,
+            need_3d=self._preview_3d_enabled,
+            need_render_2d=need_render_2d,
+            attachment_resolver=self._resolve_attachment_from_catalog,
+            record_key=rec.key,
+            debounce_ms=delay_ms,
+        )
+
+    def _on_media_loaded(self, req_id: int, data, img, dest, record_key: str) -> None:
+        if req_id != self._active_media_req_id or not self._is_open or self._closing:
+            return
+        if self._preview_3d_enabled:
+            self.model_viewer.set_asset(data)
+        rec, category = self._active_media_ctx
+        if img is not None and not img.isNull() and dest is not None and rec is not None:
+            pix = QPixmap.fromImage(img)
+            if not pix.isNull():
+                self._pix_cache[dest] = pix
+                self.image_preview.set_source_pixmap(pix)
+                self.image_preview.setToolTip(f"{dest}（离线自动生成）")
+            self._icon_library.register_saved(dest, asset_guid=rec.guid, category=category, asset_id=rec.asset_id)
+            self.icon_generated.emit(record_key or rec.key, dest)
+
+    def _on_media_failed(self, req_id: int, msg: str) -> None:
+        if req_id != self._active_media_req_id or not self._is_open or self._closing:
+            return
+        if self._preview_3d_enabled:
+            self.model_viewer.show_message(f"3D 资产加载失败：{msg}")
 
     def _render_description(self) -> None:
         if self._record is None:
@@ -818,9 +808,10 @@ class AssetDetailSheet(QWidget):
             self._record.english_desc or self._record.chinese_desc
         )
         if not text:
-            self.desc_label.setText('<span style="color:#94a3b8;">（该资产无描述文本）</span>')
+            pal = get_active_palette()
+            self.desc_label.setText(f'<span style="color:{pal.muted};">（该资产无描述文本）</span>')
         else:
-            self.desc_label.setText(unturned_richtext_to_html(text))
+            self.desc_label.setText(unturned_richtext_to_html(text, dark_mode=is_dark_mode()))
 
     @staticmethod
     def _clear_layout(layout: QVBoxLayout) -> None:
@@ -861,9 +852,10 @@ class AssetDetailSheet(QWidget):
                     if linked_id is not None and self._catalog is not None:
                         linked_text = self._catalog.item_label(linked_id)
                         btn = make_button(
-                            f"{linked_text}  ↗",
+                            linked_text,
                             lambda _c=False, iid=linked_id: self._jump_to_item_ref(iid),
                             variant="subtle",
+                            icon=FluentIcon.LINK,
                         )
                         tbl.setCellWidget(row_idx, 1, btn)
                     else:
@@ -909,10 +901,10 @@ class AssetDetailSheet(QWidget):
             empty_lbl.setObjectName("mutedHint")
             self.recipe_layout.addWidget(empty_lbl)
 
-        # 2. Recursive Crafting Tree + Base Materials Summary
+        # 2. Recursive Crafting Tree + Base Materials Summary (sized to content to avoid nested scroll trapping)
         tree_root = catalog.build_crafting_tree(rec.key, max_depth=5)
         if tree_root is not None and tree_root.children:
-            sec2 = QLabel("二、递归合成树与最底层基础原料汇总")
+            sec2 = QLabel("二、递归合成树与最底层基础原料汇总（双击任意层级可跳转）")
             sec2.setObjectName("sectionTitle")
             self.recipe_layout.addWidget(sec2)
 
@@ -930,11 +922,12 @@ class AssetDetailSheet(QWidget):
             tree_widget.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
             tree_widget.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
             tree_widget.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-            tree_widget.setMinimumHeight(180)
-            tree_widget.setMaximumHeight(280)
+
+            node_counter = [0]
 
             def _add_tree_node(parent_item: QTreeWidgetItem | None, node: CraftingTreeNode) -> QTreeWidgetItem:
-                note = "↻ 循环引用" if node.is_cycle else (
+                node_counter[0] += 1
+                note = "[循环引用]" if node.is_cycle else (
                     f"{node.blueprint.skill} Lv.{node.blueprint.skill_level}"
                     if node.blueprint and node.blueprint.skill
                     else ("可继续合成" if node.children else "基础原料")
@@ -949,8 +942,14 @@ class AssetDetailSheet(QWidget):
                     _add_tree_node(item, ch)
                 return item
 
-            root_item = _add_tree_node(None, tree_root)
+            _add_tree_node(None, tree_root)
             tree_widget.expandAll()
+            if node_counter[0] <= 18:
+                tree_widget.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                tree_widget.setFixedHeight(max(120, 38 + node_counter[0] * 30))
+            else:
+                tree_widget.setMinimumHeight(240)
+                tree_widget.setMaximumHeight(420)
             tree_widget.itemDoubleClicked.connect(self._on_tree_item_activated)
             tv.addWidget(tree_widget)
 
@@ -1001,9 +1000,10 @@ class AssetDetailSheet(QWidget):
                     role_tag = "工具" if is_tool else "材料"
                     kind_tag = "修理" if bp.is_repair else ("拆解" if bp.is_salvage else "合成")
                     btn = make_button(
-                        f"{target_rec.display_name} ({kind_tag}·{role_tag}) ↗",
+                        f"{target_rec.display_name} ({kind_tag}·{role_tag})",
                         lambda _c=False, k=target_rec.key: self._jump_to_key(k),
                         variant="subtle",
+                        icon=FluentIcon.LINK,
                     )
                     flow.addWidget(btn)
 
@@ -1043,7 +1043,7 @@ class AssetDetailSheet(QWidget):
         kind = "修理配方" if bp.is_repair else ("拆解配方" if bp.is_salvage else f"合成配方 ({bp.bp_type})")
         head = QHBoxLayout()
         tag = QLabel(kind)
-        tag.setObjectName("accentBadge")
+        tag.setObjectName("tintedBadge")
         head.addWidget(tag)
         if bp.skill:
             sk = QLabel(f"技能：{bp.skill}" + (f" Lv.{bp.skill_level}" if bp.skill_level else ""))

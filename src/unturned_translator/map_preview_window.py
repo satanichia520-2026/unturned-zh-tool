@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QHBoxLayout,
@@ -14,10 +14,16 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import CheckBox, RadioButton
+from qfluentwidgets import CheckBox, FluentIcon, RadioButton, ToolButton
 
-from .core.map_locations import LocationCategory, MapLocationDocument, MapLocationNode
-from .ui_style import get_active_palette, make_button, make_card
+from .core.map_locations import (
+    CartographyVolume,
+    LocationCategory,
+    MapLocationDocument,
+    MapLocationNode,
+    border_for_map_size,
+)
+from .ui_style import FlowLayout, get_active_palette, make_button, make_card, monospace_font
 
 
 def _load_scaled_pixmap(path: Path, max_dim: int = 2048) -> QPixmap:
@@ -45,11 +51,14 @@ class _MapRadarCanvas(QWidget):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setMinimumSize(420, 420)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("地图雷达画布")
         self.setCursor(Qt.CursorShape.OpenHandCursor)
 
         self._pixmap = QPixmap()
         self._map_size = 4096
-        self._border = 64
+        self._border = border_for_map_size(4096)
+        self._cartography_volume: CartographyVolume | None = None
         self._nodes: tuple[MapLocationNode, ...] = ()
         self._edits: dict[str, str] = {}
         self._selected_node_id: str | None = None
@@ -68,10 +77,18 @@ class _MapRadarCanvas(QWidget):
         self._hit_rects: list[tuple[QRectF, str]] = []
         self._needs_initial_fit = True
 
-    def set_map_image(self, pixmap: QPixmap, *, map_size: int) -> None:
+    def set_map_image(
+        self,
+        pixmap: QPixmap,
+        *,
+        map_size: int,
+        border: int | None = None,
+        cartography_volume: CartographyVolume | None = None,
+    ) -> None:
         self._pixmap = pixmap
         self._map_size = max(512, map_size)
-        self._border = 16 if self._map_size <= 512 else 64
+        self._border = border if border is not None else border_for_map_size(self._map_size)
+        self._cartography_volume = cartography_volume
         if self._needs_initial_fit:
             self.fit_to_view()
         else:
@@ -94,7 +111,7 @@ class _MapRadarCanvas(QWidget):
         if center and node_id:
             target = next((n for n in self._nodes if n.node_id == node_id), None)
             if target is not None and not self._pixmap.isNull():
-                u, v = self._world_to_uv(target.position[0], target.position[2])
+                u, v = self._world_to_uv(target.position[0], target.position[2], target.position[1])
                 if -0.25 <= u <= 1.25 and -0.25 <= v <= 1.25:
                     w = self._pixmap.width() * self._zoom
                     h = self._pixmap.height() * self._zoom
@@ -118,7 +135,9 @@ class _MapRadarCanvas(QWidget):
     def _span(self) -> float:
         return float(max(1, self._map_size - self._border * 2))
 
-    def _world_to_uv(self, x: float, z: float) -> tuple[float, float]:
+    def _world_to_uv(self, x: float, z: float, y: float = 0.0) -> tuple[float, float]:
+        if self._cartography_volume is not None:
+            return self._cartography_volume.world_to_uv(x, y, z)
         span = self._span()
         return (x / span + 0.5, 0.5 - z / span)
 
@@ -136,6 +155,8 @@ class _MapRadarCanvas(QWidget):
             return None
         u = (pos.x() - self._offset.x()) / w
         v = (pos.y() - self._offset.y()) / h
+        if self._cartography_volume is not None:
+            return self._cartography_volume.uv_to_world_xz(u, v)
         span = self._span()
         return ((u - 0.5) * span, (0.5 - v) * span)
 
@@ -233,7 +254,7 @@ class _MapRadarCanvas(QWidget):
             if is_other and not self._show_other_nodes:
                 continue
 
-            u, v = self._world_to_uv(node.position[0], node.position[2])
+            u, v = self._world_to_uv(node.position[0], node.position[2], node.position[1])
             pt = self._uv_to_screen(u, v)
 
             # Skip wildly offscreen nodes
@@ -367,6 +388,35 @@ class _MapRadarCanvas(QWidget):
         self.zoom_by(factor, anchor=event.position())
         event.accept()
 
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        step = 48.0
+        if key == Qt.Key.Key_Left:
+            self._offset = QPointF(self._offset.x() + step, self._offset.y())
+        elif key == Qt.Key.Key_Right:
+            self._offset = QPointF(self._offset.x() - step, self._offset.y())
+        elif key == Qt.Key.Key_Up:
+            self._offset = QPointF(self._offset.x(), self._offset.y() + step)
+        elif key == Qt.Key.Key_Down:
+            self._offset = QPointF(self._offset.x(), self._offset.y() - step)
+        elif key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self.zoom_by(1.2)
+            event.accept()
+            return
+        elif key == Qt.Key.Key_Minus:
+            self.zoom_by(1.0 / 1.2)
+            event.accept()
+            return
+        elif key in (Qt.Key.Key_0, Qt.Key.Key_R):
+            self.fit_to_view()
+            event.accept()
+            return
+        else:
+            super().keyPressEvent(event)
+            return
+        self.update()
+        event.accept()
+
 
 class MapPreviewWindow(QWidget):
     """Independent popup window displaying Unturned GPS (Map.png) & Paper Chart (Chart.png) with live labels."""
@@ -385,12 +435,12 @@ class MapPreviewWindow(QWidget):
         self._gps_pixmap = QPixmap()
         self._chart_pixmap = QPixmap()
         self._map_size = 4096
+        self._map_border = border_for_map_size(4096)
+        self._cartography_volume: CartographyVolume | None = None
 
-        # Top control bar
+        # Top control bar (responsive FlowLayout so controls never clip at 620px width)
         bar_card = make_card()
-        bar_layout = QHBoxLayout(bar_card)
-        bar_layout.setContentsMargins(10, 8, 10, 8)
-        bar_layout.setSpacing(10)
+        bar_layout = FlowLayout(bar_card, margin=10, h_spacing=10, v_spacing=6)
 
         self._mode_group = QButtonGroup(self)
         self.gps_radio = RadioButton("卫星地图 (GPS)")
@@ -412,48 +462,79 @@ class MapPreviewWindow(QWidget):
         for cb in (self.show_labels_check, self.show_en_check, self.show_other_check, self.show_grid_check):
             cb.toggled.connect(self._sync_options)
 
-        bar_layout.addWidget(self.gps_radio)
-        bar_layout.addWidget(self.chart_radio)
-        bar_layout.addWidget(self.show_labels_check)
-        bar_layout.addWidget(self.show_en_check)
-        bar_layout.addWidget(self.show_other_check)
-        bar_layout.addWidget(self.show_grid_check)
-        bar_layout.addStretch(1)
-        bar_layout.addWidget(make_button("－", lambda: self.canvas.zoom_by(1.0 / 1.25), variant="subtle"))
-        bar_layout.addWidget(make_button("＋", lambda: self.canvas.zoom_by(1.25), variant="subtle"))
-        bar_layout.addWidget(make_button("适应窗口", lambda: self.canvas.fit_to_view(), variant="subtle"))
+        zoom_out_btn = ToolButton(FluentIcon.ZOOM_OUT, self)
+        zoom_out_btn.setFixedSize(32, 30)
+        zoom_out_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        zoom_out_btn.setToolTip("缩小视图 (-)")
+        zoom_out_btn.setAccessibleName("缩小地图")
+        zoom_out_btn.clicked.connect(lambda: self.canvas.zoom_by(1.0 / 1.25))
+
+        zoom_in_btn = ToolButton(FluentIcon.ZOOM_IN, self)
+        zoom_in_btn.setFixedSize(32, 30)
+        zoom_in_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        zoom_in_btn.setToolTip("放大视图 (+)")
+        zoom_in_btn.setAccessibleName("放大地图")
+        zoom_in_btn.clicked.connect(lambda: self.canvas.zoom_by(1.25))
+        fit_btn = make_button("适应窗口", lambda: self.canvas.fit_to_view(), variant="subtle", tooltip="适应窗口 (0 / R)")
+
+        for w in (
+            self.gps_radio,
+            self.chart_radio,
+            self.show_labels_check,
+            self.show_en_check,
+            self.show_other_check,
+            self.show_grid_check,
+            zoom_out_btn,
+            zoom_in_btn,
+            fit_btn,
+        ):
+            bar_layout.addWidget(w)
 
         self.canvas = _MapRadarCanvas(self)
         self.canvas.node_clicked.connect(self.node_clicked.emit)
 
-        # Bottom radar HUD bar
+        # Compact legend + radar HUD bar (wraps cleanly below 620px; monospace coordinates prevent jitter)
+        legend_wrap = QWidget()
+        legend_row = FlowLayout(legend_wrap, margin=2, h_spacing=12, v_spacing=2)
+        legend_label = QLabel("图例：白=未译 · 绿=已译 · 黄=待保存 · 蓝=选中 · 橙=其他")
+        legend_label.setObjectName("mutedHint")
+        self.hint_label = QLabel("方向键/拖拽平移 · 滚轮/+-缩放 · 双击/R重置 · Esc关闭")
+        self.hint_label.setObjectName("mutedHint")
+        legend_row.addWidget(legend_label)
+        legend_row.addWidget(self.hint_label)
+
         hud_row = QHBoxLayout()
         hud_row.setContentsMargins(4, 0, 4, 0)
         self.coord_label = QLabel("移动鼠标查看世界坐标")
         self.coord_label.setObjectName("mutedHint")
+        self.coord_label.setFont(monospace_font())
         self.zoom_label = QLabel("缩放 100%")
         self.zoom_label.setObjectName("mutedHint")
-        self.hint_label = QLabel("滚轮缩放 · 左键拖拽平移 · 双击重置 · 点击地名可直接定位编辑")
-        self.hint_label.setObjectName("mutedHint")
+        self.zoom_label.setFont(monospace_font())
         hud_row.addWidget(self.coord_label)
         hud_row.addStretch(1)
-        hud_row.addWidget(self.hint_label)
-        hud_row.addSpacing(12)
         hud_row.addWidget(self.zoom_label)
 
         self.canvas.cursor_world_moved.connect(self.coord_label.setText)
         self.canvas.zoom_changed.connect(lambda z: self.zoom_label.setText(f"缩放 {int(round(z * 100))}%"))
 
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.activated.connect(self.close)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 8)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
         layout.addWidget(bar_card)
         layout.addWidget(self.canvas, 1)
+        layout.addWidget(legend_wrap)
         layout.addLayout(hud_row)
 
     def load_document(self, doc: MapLocationDocument, edits: dict[str, str]) -> None:
         map_size = doc.map_size.size if doc.map_size is not None else 4096
+        map_border = doc.map_size.border if doc.map_size is not None else border_for_map_size(map_size)
         self._map_size = map_size
+        self._map_border = map_border
+        self._cartography_volume = doc.cartography_volume
         if self._map_root != doc.map_root:
             self._map_root = doc.map_root
             self._gps_pixmap = _load_scaled_pixmap(doc.map_root / "Map.png")
@@ -464,9 +545,16 @@ class MapPreviewWindow(QWidget):
                 self.gps_radio.setChecked(True)
             elif self.gps_radio.isChecked() and self._gps_pixmap.isNull() and not self._chart_pixmap.isNull():
                 self.chart_radio.setChecked(True)
-            self.setWindowTitle(f"地图雷达预览 — {doc.map_root.name} ({doc.map_size.label if doc.map_size else ''})")
+            size_part = doc.map_size.label if doc.map_size else ""
+            if doc.cartography_volume is not None:
+                vol_part = f"测绘区 {doc.cartography_volume.size_label}"
+                size_part = f"{size_part} · {vol_part}" if size_part else vol_part
+            title_suffix = f" ({size_part})" if size_part else ""
+            self.setWindowTitle(f"地图雷达预览 — {doc.map_root.name}{title_suffix}")
             self._switch_layer()
             self.canvas.fit_to_view()
+        else:
+            self._switch_layer()
 
         self.canvas.set_nodes_and_edits(doc.nodes, edits)
 
@@ -489,7 +577,12 @@ class MapPreviewWindow(QWidget):
         pix = self._gps_pixmap if self.gps_radio.isChecked() else self._chart_pixmap
         if pix.isNull():
             pix = self._chart_pixmap if not self._chart_pixmap.isNull() else self._gps_pixmap
-        self.canvas.set_map_image(pix, map_size=self._map_size)
+        self.canvas.set_map_image(
+            pix,
+            map_size=self._map_size,
+            border=self._map_border,
+            cartography_volume=self._cartography_volume,
+        )
 
     def _sync_options(self) -> None:
         self.canvas.set_options(

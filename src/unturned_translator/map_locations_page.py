@@ -26,7 +26,6 @@ from qfluentwidgets import (
 )
 
 from .async_worker import BackgroundTaskRunner, LoadingBanner
-from .core.diagnostics import consume_last_background_traceback
 from .core.map_locations import (
     LocationCategory,
     MapLocationDocument,
@@ -41,7 +40,8 @@ from .core.map_locations import (
 )
 from .error_dialog import show_error_dialog
 from .map_preview_window import MapPreviewWindow
-from .ui_style import FlowLayout, disable_smooth_scroll, make_button, make_card, theme_brush
+from .preferences import AppPreferences
+from .ui_style import FlowLayout, disable_smooth_scroll, make_button, make_card, monospace_font, theme_brush
 
 
 _CATEGORY_FILTERS = (
@@ -57,9 +57,15 @@ _CATEGORY_FILTERS = (
 class MapLocationsPage(QWidget):
     notify_requested = Signal(str, str)
 
-    def __init__(self, settings: QSettings | None = None) -> None:
+    def __init__(
+        self,
+        settings: QSettings | None = None,
+        *,
+        preferences: AppPreferences | None = None,
+    ) -> None:
         super().__init__()
-        self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
+        self._prefs = preferences or AppPreferences(settings, self)
+        self._settings = self._prefs.raw_settings
         self._runner = BackgroundTaskRunner(self)
         self._doc: MapLocationDocument | None = None
         # node_id -> current Chinese translation text ("" means untranslated / fallback to English)
@@ -74,11 +80,11 @@ class MapLocationsPage(QWidget):
         path_layout.setSpacing(8)
         self.map_path = LineEdit()
         self.map_path.setPlaceholderText("选择 Unturned 地图根目录（含 Level.hierarchy 或 Environment/Nodes.dat）…")
-        last_map = str(self._settings.value("map_locations/root", ""))
+        last_map = self._prefs.map_locations_root()
         if last_map:
             self.map_path.setText(last_map)
         self.browse_btn = make_button("浏览…", self._browse_map, icon=FluentIcon.FOLDER)
-        self.scan_btn = make_button("扫描读取", self.scan, variant="primary", icon=FluentIcon.SYNC)
+        self.scan_btn = make_button("扫描读取", self.scan, icon=FluentIcon.SYNC)
         path_layout.addWidget(QLabel("地图目录"))
         path_layout.addWidget(self.map_path, 1)
         path_layout.addWidget(self.browse_btn)
@@ -100,7 +106,6 @@ class MapLocationsPage(QWidget):
         self.radar_preview_btn = make_button(
             "地图雷达预览…",
             self.open_radar_preview,
-            variant="primary",
             icon=FluentIcon.GLOBE,
             tooltip="弹出独立地图窗口预览 GPS 卫星图 / 纸质地图及地名实时显示效果",
         )
@@ -125,7 +130,7 @@ class MapLocationsPage(QWidget):
         )
         self.revert_all_btn = make_button(
             "撤销全部未保存修改",
-            self.revert_all,
+            lambda: self.revert_all(confirm=True),
             variant="subtle",
             icon=FluentIcon.CANCEL,
             tooltip="放弃所有尚未保存的表格修改，恢复到上次保存的状态",
@@ -151,7 +156,7 @@ class MapLocationsPage(QWidget):
 
         self.search_input = SearchLineEdit()
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setPlaceholderText("按英文原名、中文译名、键名或备注关键词筛选…")
+        self.search_input.setPlaceholderText("按英文原名、中文译名、键名或备注关键词筛选… (Ctrl+F)")
         self.search_input.textChanged.connect(self._apply_filters)
 
         filter_bar.addWidget(QLabel("显示范围："))
@@ -173,7 +178,7 @@ class MapLocationsPage(QWidget):
                 "区域分类",
                 "Schinese.dat 键名",
                 "英文原名（只读）",
-                "中文译名（双击编辑，留空回退英文）",
+                "中文译名（双击编辑）",
                 "地图可见",
                 "坐标 (X, Z)",
                 "分类说明",
@@ -189,14 +194,14 @@ class MapLocationsPage(QWidget):
         )
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(0, 96)
+        self.table.setColumnWidth(0, 112)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(4, 72)
+        self.table.setColumnWidth(4, 76)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(5, 118)
+        self.table.setColumnWidth(5, 160)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.table.itemChanged.connect(self._on_cell_edited)
         self.table.currentCellChanged.connect(self._on_current_row_changed)
@@ -238,22 +243,19 @@ class MapLocationsPage(QWidget):
             f"弹出独立地图窗口预览 GPS 卫星图 / 纸质地图及地名实时显示效果{_fmt('map.open_radar')}"
         )
         self.scan_btn.setToolTip(f"重新读取地图目录中的地名节点与 Schinese.dat{_fmt('global.scan_refresh')}")
-
-    def _auto_scan_enabled(self) -> bool:
-        val = self._settings.value("prefs/auto_scan", True)
-        return val if isinstance(val, bool) else str(val).strip().lower() in {"1", "true", "yes", "on"}
+        self.search_input.setPlaceholderText(f"按英文原名、中文译名、键名或备注关键词筛选…{_fmt('global.focus_search')}")
 
     def _default_browse_dir(self) -> str:
         current = self.map_path.text().strip()
         if current:
             return current
-        game = str(self._settings.value("paths/unturned_game", "")).strip()
-        if game:
-            maps_dir = Path(game) / "Maps"
+        gp = self._prefs.game_path()
+        if gp is not None:
+            maps_dir = gp / "Maps"
             if maps_dir.is_dir():
                 return str(maps_dir)
-            return game
-        return str(self._settings.value("paths/unturned_workshop", ""))
+            return str(gp)
+        return self._prefs.workshop_path_str()
 
     def _set_busy(self, busy: bool) -> None:
         self.browse_btn.setEnabled(not busy)
@@ -274,10 +276,28 @@ class MapLocationsPage(QWidget):
         if self._runner.is_running:
             return
         selected = QFileDialog.getExistingDirectory(self, "选择地图根目录", self._default_browse_dir())
-        if selected:
+        if not selected:
+            return
+        if self._prefs.auto_scan_enabled():
+            if not self._confirm_discard_dirty_before_rescan():
+                return
             self.map_path.setText(selected)
-            if self._auto_scan_enabled():
-                self.scan()
+            self.scan(_skip_dirty_confirm=True)
+        else:
+            self.map_path.setText(selected)
+
+    def _confirm_discard_dirty_before_rescan(self) -> bool:
+        dirty = self._dirty_changes()
+        if not dirty:
+            return True
+        answer = QMessageBox.question(
+            self,
+            "未保存的地名修改",
+            f"当前有 {len(dirty)} 项地图地名尚未保存，重新扫描将丢弃未保存修改，确定继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def _dirty_changes(self) -> dict[str, str]:
         if self._doc is None:
@@ -289,19 +309,11 @@ class MapLocationsPage(QWidget):
                 changes[node.node_id] = edited
         return changes
 
-    def scan(self) -> None:
+    def scan(self, *, _skip_dirty_confirm: bool = False) -> None:
         if self._runner.is_running:
             return
-        if self._dirty_changes():
-            answer = QMessageBox.question(
-                self,
-                "未保存的地名修改",
-                f"当前有 {len(self._dirty_changes())} 项地图地名尚未保存，重新扫描将丢弃未保存修改，确定继续吗？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
+        if not _skip_dirty_confirm and not self._confirm_discard_dirty_before_rescan():
+            return
 
         text = self.map_path.text().strip()
         if not text:
@@ -320,7 +332,7 @@ class MapLocationsPage(QWidget):
             self.loading_banner.finish()
             self._doc = doc
             self._edits = {node.node_id: node.translated_name for node in doc.nodes}
-            self._settings.setValue("map_locations/root", str(root))
+            self._prefs.set_map_locations_root(str(root))
             self._apply_filters()
             self._set_busy(False)
             self._sync_preview_window()
@@ -329,7 +341,7 @@ class MapLocationsPage(QWidget):
                 "success",
             )
 
-        def _fail(message: str) -> None:
+        def _fail(message: str, tb_text: str = "") -> None:
             self.loading_banner.finish()
             self._set_busy(False)
             show_error_dialog(
@@ -337,7 +349,7 @@ class MapLocationsPage(QWidget):
                 "读取地图地名失败",
                 message,
                 context={"地图目录": str(root)},
-                tb_text=consume_last_background_traceback(),
+                tb_text=tb_text,
                 area="MapLocationsScan",
             )
 
@@ -358,7 +370,29 @@ class MapLocationsPage(QWidget):
         return self._runner.wait_until_idle(timeout_ms)
 
     def refresh_theme(self) -> None:
-        self._apply_filters()
+        """Update table brushes in-place without clearing selection, scroll offset, or active cell edits."""
+        main_brush = theme_brush("success")
+        other_brush = theme_brush("warning")
+        mono = monospace_font()
+        self.table.blockSignals(True)
+        try:
+            for row, node in enumerate(self._visible_nodes):
+                cat_item = self.table.item(row, 0)
+                if cat_item is not None:
+                    cat_item.setBackground(main_brush if node.category is LocationCategory.MAIN_MAP else other_brush)
+                target_item = self.table.item(row, 3)
+                if target_item is not None:
+                    current_target = self._edits.get(node.node_id, node.translated_name)
+                    self._style_target_cell(
+                        target_item,
+                        is_dirty=current_target.strip() != node.translated_name.strip(),
+                        is_translated=bool(current_target.strip()),
+                    )
+                pos_item = self.table.item(row, 5)
+                if pos_item is not None:
+                    pos_item.setFont(mono)
+        finally:
+            self.table.blockSignals(False)
         if self._preview_window is not None:
             self._preview_window.refresh_theme()
 
@@ -426,9 +460,11 @@ class MapLocationsPage(QWidget):
 
                 orig_item = QTableWidgetItem(node.name)
                 orig_item.setFlags(ro_flags)
+                orig_item.setToolTip(node.name)
 
                 target_item = QTableWidgetItem(current_target)
                 target_item.setFlags(edit_flags)
+                target_item.setToolTip(current_target or "双击编辑中文译名（留空将回退英文原名）")
                 self._style_target_cell(target_item, is_dirty=is_dirty, is_translated=is_translated)
 
                 vis_item = QTableWidgetItem("显示" if node.is_visible_on_map else "隐藏")
@@ -436,9 +472,11 @@ class MapLocationsPage(QWidget):
 
                 pos_item = QTableWidgetItem(node.position_xz_text)
                 pos_item.setFlags(ro_flags)
+                pos_item.setFont(monospace_font())
 
                 reason_item = QTableWidgetItem(node.category_reason)
                 reason_item.setFlags(ro_flags)
+                reason_item.setToolTip(node.category_reason)
 
                 for col, item in enumerate((cat_item, key_item, orig_item, target_item, vis_item, pos_item, reason_item)):
                     self.table.setItem(row, col, item)
@@ -537,6 +575,8 @@ class MapLocationsPage(QWidget):
             self.summary.setText("请选择地图根目录后点击“扫描读取”。")
             return
         size_text = self._doc.map_size.label if self._doc.map_size else "未知尺寸"
+        if self._doc.cartography_volume is not None:
+            size_text += f" · 测绘区 {self._doc.cartography_volume.size_label}"
         zh_state = "已存在" if self._doc.schinese_exists else "保存时新建"
         main_tr = sum(
             1
@@ -585,9 +625,20 @@ class MapLocationsPage(QWidget):
         self._update_controls()
         self._sync_preview_window()
 
-    def revert_all(self) -> None:
+    def revert_all(self, *, confirm: bool = False) -> None:
         if self._doc is None:
             return
+        dirty = self._dirty_changes()
+        if confirm and dirty:
+            ans = QMessageBox.question(
+                self,
+                "确认撤销全部未保存修改",
+                f"确定放弃全部 {len(dirty)} 项未保存的地图地名修改，并恢复到上次保存的状态吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         self._edits = {node.node_id: node.translated_name for node in self._doc.nodes}
         self._apply_filters()
         self._update_controls()

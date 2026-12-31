@@ -1,21 +1,22 @@
-"""AI-friendly grouped JSON (.json) export and validated multi-part import for Unturned localization."""
+"""AI-friendly grouped JSON (.json) Transfer Package codec adapter for Unturned localization."""
 
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from . import atomic_write_json
 from .comparison import FileDifference
-from .dat import read_dat
-from .excel import ExcelImportPlan, FileImportPlan, apply_xlsx_import
-from .export import required_tokens
-from .icons import item_id_for_localization
-from .key_comparison import KeyChange, compare_keys
+from .transfer import (
+    ExcelImportPlan,
+    TransferUpdate,
+    apply_transfer_plan,
+    build_transfer_plan,
+    extract_transfer_groups,
+)
 from .workshop import WorkshopEntry
 
 JSON_FORMAT_VERSION = "unturned-zh-grouped-v1"
@@ -78,7 +79,6 @@ def loads_tolerant_json(raw_text: str, *, source_name: str = "JSON") -> object:
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError as first_err:
-        # Retry once after removing simple trailing commas like {"a": 1,}
         fixed = _TRAILING_COMMA_RE.sub(r"\1", cleaned)
         if fixed != cleaned:
             try:
@@ -89,29 +89,6 @@ def loads_tolerant_json(raw_text: str, *, source_name: str = "JSON") -> object:
             f"{source_name} 不是合法的 JSON（第 {first_err.lineno} 行第 {first_err.colno} 列：{first_err.msg}）。\n"
             f"请检查 AI 输出是否被截断、缺少闭合括号，或中文译文里混入了未转义的英文双引号 \"。"
         ) from first_err
-
-
-def _atomic_write_json(path: Path, payload: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    tmp_name = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            newline="\n",
-            dir=path.parent,
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_name = tmp.name
-            tmp.write(text)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp_name, path)
-    finally:
-        if tmp_name and os.path.exists(tmp_name):
-            os.unlink(tmp_name)
 
 
 def export_entries_to_json(
@@ -125,72 +102,30 @@ def export_entries_to_json(
     include_review_context: bool = True,
     split_max_entries: int = 0,
 ) -> JsonExportResult:
-    """Export localization entries as AI-friendly per-file grouped JSON (optionally split into parts)."""
-    diff_map = differences or {}
+    """Export localization entries as AI-friendly per-file grouped JSON via Localization Transfer."""
+    groups, _skipped = extract_transfer_groups(
+        entries,
+        row_filter=row_filter,
+        review_differences=differences,
+        include_item_id=include_item_id,
+    )
+
     file_blocks: list[dict[str, object]] = []
     total_entry_count = 0
-
-    for item in entries:
-        try:
-            english = read_dat(item.source)
-        except (OSError, ValueError):
-            continue
-        zh_map = {}
-        zh_path = item.source.with_name("Schinese.dat")
-        if zh_path.is_file():
-            try:
-                zh_map = read_dat(zh_path).by_key()
-            except (OSError, ValueError):
-                zh_map = {}
-
-        diff = diff_map.get(item.source)
-        review_map: dict[str, object] = {}
-        if diff is not None:
-            try:
-                review_map = {r.key.casefold(): r for r in compare_keys(diff.old_path, diff.new_path)}
-            except (OSError, ValueError):
-                review_map = {}
-
-        item_id = item_id_for_localization(item.source) if include_item_id else None
-        rel_posix = item.relative_path.as_posix()
+    for group in groups:
         entries_obj: dict[str, dict[str, str]] = {}
+        for row in group.rows:
+            rec: dict[str, str] = {"en": row.english, "zh": row.chinese}
+            if include_review_context:
+                if row.old_english:
+                    rec["old_en"] = row.old_english
+                if row.old_chinese:
+                    rec["old_zh"] = row.old_chinese
+            entries_obj[row.key] = rec
 
-        for en_entry in english.entries:
-            en_val = en_entry.value
-            if not en_val.strip():
-                continue
-            folded = en_entry.key.casefold()
-            zh_val = zh_map[folded].value if folded in zh_map else ""
-            is_placeholder = bool(zh_val.strip() and zh_val.strip() == en_val.strip())
-            is_translated = bool(zh_val.strip()) and not is_placeholder
-
-            kdiff = review_map.get(folded)
-            if row_filter == "untranslated" and is_translated:
-                continue
-            if row_filter == "translated" and not is_translated:
-                continue
-            if row_filter == "changed_or_added":
-                if kdiff is None or getattr(kdiff, "change", None) not in {KeyChange.MODIFIED, KeyChange.ADDED}:
-                    continue
-
-            # Leave placeholder copies empty in zh so AI clearly knows it needs translation
-            export_zh = "" if is_placeholder else zh_val
-            rec: dict[str, str] = {"en": en_val, "zh": export_zh}
-            if include_review_context and kdiff is not None:
-                old_en = getattr(kdiff, "old_english", "") or ""
-                old_zh = getattr(kdiff, "old_chinese", "") or ""
-                if old_en:
-                    rec["old_en"] = old_en
-                if old_zh:
-                    rec["old_zh"] = old_zh
-            entries_obj[en_entry.key] = rec
-
-        if not entries_obj:
-            continue
-
-        block: dict[str, object] = {"path": rel_posix}
-        if item_id is not None:
-            block["item_id"] = str(item_id)
+        block: dict[str, object] = {"path": group.relative_path}
+        if include_item_id and group.item_id is not None:
+            block["item_id"] = group.item_id
         block["entries"] = entries_obj
         file_blocks.append(block)
         total_entry_count += len(entries_obj)
@@ -235,7 +170,7 @@ def export_entries_to_json(
         else:
             target_path = out_base
         payload["files"] = chunk
-        _atomic_write_json(target_path, payload)
+        atomic_write_json(target_path, payload)
         written_paths.append(target_path)
 
     return JsonExportResult(
@@ -266,18 +201,13 @@ def plan_json_import(
     *,
     overwrite_existing_values: bool = True,
 ) -> ExcelImportPlan:
-    """Validate one or more grouped JSON files and compute per-file Schinese.dat write plans."""
-    root = Path(root).resolve()
-    if not root.is_dir():
-        raise ValueError(f"父文件夹不存在：{root}")
-
+    """Parse one or more grouped JSON files into TransferUpdates and delegate planning to core.transfer."""
     paths = [Path(json_paths)] if isinstance(json_paths, (str, Path)) else [Path(p) for p in json_paths]
     if not paths:
         raise ValueError("未选择任何 JSON 文件。")
 
-    grouped: dict[Path, list[tuple[str, str, str]]] = {}
-    errors: list[str] = []
-    skipped_blank = 0
+    updates: list[TransferUpdate] = []
+    pre_errors: list[str] = []
 
     for jp in paths:
         if not jp.is_file():
@@ -285,146 +215,50 @@ def plan_json_import(
         raw_text = jp.read_text(encoding="utf-8-sig", errors="replace")
         data = loads_tolerant_json(raw_text, source_name=jp.name)
 
-        # Support primary grouped format: {"files": [{"path": ..., "entries": {...}}]}
-        # Also tolerate flat array format: [{"path": ..., "key": ..., "zh": ...}]
-        raw_items: list[tuple[str, str, str, str]] = []  # (label, rel_raw, key_raw, zh_raw)
         if isinstance(data, dict) and isinstance(data.get("files"), list):
             for f_idx, file_obj in enumerate(data["files"], start=1):
                 if not isinstance(file_obj, dict):
-                    errors.append(f"{jp.name} 第 {f_idx} 个文件项格式无效（应为对象）。")
+                    pre_errors.append(f"{jp.name} 第 {f_idx} 个文件项格式无效（应为对象）。")
                     continue
                 rel_raw = str(file_obj.get("path") or file_obj.get("relative_path") or "").strip()
                 entries_obj = file_obj.get("entries")
                 if not rel_raw or not isinstance(entries_obj, dict):
-                    errors.append(f"{jp.name} 第 {f_idx} 个文件项缺少有效的 path 或 entries。")
+                    pre_errors.append(f"{jp.name} 第 {f_idx} 个文件项缺少有效的 path 或 entries。")
                     continue
                 for key_raw, entry_val in entries_obj.items():
                     key_str = str(key_raw).strip()
                     zh_val, err = _extract_zh_from_entry(entry_val)
                     if err is not None:
-                        errors.append(f"{jp.name}（{rel_raw} / {key_str}）：{err}。")
+                        pre_errors.append(f"{jp.name}（{rel_raw} / {key_str}）：{err}。")
                         continue
                     assert zh_val is not None
-                    raw_items.append((f"{jp.name}", rel_raw, key_str, zh_val))
+                    updates.append(TransferUpdate(jp.name, rel_raw, key_str, zh_val))
         elif isinstance(data, list):
             for idx, row_obj in enumerate(data, start=1):
                 if not isinstance(row_obj, dict):
-                    errors.append(f"{jp.name} 第 {idx} 条格式无效（应为对象）。")
+                    pre_errors.append(f"{jp.name} 第 {idx} 条格式无效（应为对象）。")
                     continue
                 rel_raw = str(row_obj.get("path") or row_obj.get("relative_path") or row_obj.get("相对路径") or "").strip()
                 key_raw = str(row_obj.get("key") or row_obj.get("键名") or "").strip()
                 zh_val, err = _extract_zh_from_entry(row_obj)
                 if err is not None:
-                    errors.append(f"{jp.name} 第 {idx} 条（{rel_raw} / {key_raw}）：{err}。")
+                    pre_errors.append(f"{jp.name} 第 {idx} 条（{rel_raw} / {key_raw}）：{err}。")
                     continue
                 assert zh_val is not None
-                raw_items.append((f"{jp.name} 第 {idx} 条", rel_raw, key_raw, zh_val))
+                updates.append(TransferUpdate(f"{jp.name} 第 {idx} 条", rel_raw, key_raw, zh_val))
         else:
             raise ValueError(
                 f"{jp.name} 顶层结构不符合要求：缺少 files 数组。\n"
                 f"请确认导入的是由本工具导出的分组 JSON 文件（或包含 path/key/zh 的 JSON 数组）。"
             )
 
-        for label, rel_raw, key_raw, zh_raw in raw_items:
-            if not zh_raw.strip():
-                skipped_blank += 1
-                continue
-            if "\n" in zh_raw or "\r" in zh_raw:
-                errors.append(f"{label}（{rel_raw} / {key_raw}）：译文包含真实换行符，Unturned 必须使用 <br> 换行。")
-                continue
-            zh_clean = zh_raw.strip()
-            if not rel_raw or not key_raw:
-                errors.append(f"{label}：缺少相对路径或键名。")
-                continue
-            rel_path = Path(rel_raw.replace("\\", "/"))
-            if rel_path.is_absolute():
-                errors.append(f"{label}：不允许绝对路径（{rel_raw}）。")
-                continue
-            try:
-                target_en = (root / rel_path).resolve()
-                target_en.relative_to(root)
-            except ValueError:
-                errors.append(f"{label}：路径越界（{rel_raw}）。")
-                continue
-            if target_en.name.lower() != "english.dat" or not target_en.is_file():
-                errors.append(f"{label}：找不到对应 English.dat（{rel_raw}）。")
-                continue
-            grouped.setdefault(target_en, []).append((label, key_raw, zh_clean))
-
-    file_plans: list[FileImportPlan] = []
-    unchanged_rows = 0
-
-    for source, updates in sorted(grouped.items(), key=lambda item: str(item[0]).lower()):
-        rel = source.relative_to(root)
-        try:
-            english = read_dat(source)
-            if english.duplicate_keys:
-                raise ValueError(f"英文文件含重复键：{', '.join(english.duplicate_keys)}")
-            zh_path = source.with_name("Schinese.dat")
-            existing_zh = read_dat(zh_path) if zh_path.is_file() else None
-            if existing_zh and existing_zh.duplicate_keys:
-                raise ValueError(f"现有中文文件含重复键：{', '.join(existing_zh.duplicate_keys)}")
-        except (OSError, ValueError) as exc:
-            errors.append(f"{rel}: {exc}")
-            continue
-
-        en_map = english.by_key()
-        merged: dict[str, str] = {}
-        existing_map = existing_zh.by_key() if existing_zh else {}
-        for entry in english.entries:
-            folded = entry.key.casefold()
-            existing_entry = existing_map.get(folded)
-            merged[folded] = existing_entry.value if (existing_entry and existing_entry.value.strip()) else ""
-
-        updated_keys = 0
-        for label, key_raw, zh_val in updates:
-            folded = key_raw.casefold()
-            en_entry = en_map.get(folded)
-            if en_entry is None:
-                errors.append(f"{label}（{rel}）：键 {key_raw} 不存在于 English.dat。")
-                continue
-            exp_tokens = required_tokens(en_entry.value)
-            act_tokens = required_tokens(zh_val)
-            if exp_tokens != act_tokens:
-                exp_txt = "、".join(exp_tokens) if exp_tokens else "无"
-                act_txt = "、".join(act_tokens) if act_tokens else "无"
-                errors.append(
-                    f"{label}（{rel} / {key_raw}）：占位符或格式标记不一致（原文：{exp_txt}；译文：{act_txt}）。"
-                )
-                continue
-            current_val = merged.get(folded, "")
-            has_real_existing = bool(current_val.strip() and current_val.strip() != en_entry.value.strip())
-            if has_real_existing and not overwrite_existing_values:
-                unchanged_rows += 1
-                continue
-            if current_val == zh_val:
-                unchanged_rows += 1
-                continue
-            merged[folded] = zh_val
-            updated_keys += 1
-
-        if updated_keys > 0:
-            translated_count = sum(
-                1 for e in english.entries if e.value.strip() and merged.get(e.key.casefold(), "").strip()
-            )
-            file_plans.append(
-                FileImportPlan(
-                    source=source,
-                    relative_path=rel,
-                    existing_target=zh_path.is_file(),
-                    merged_translations=merged,
-                    updated_key_count=updated_keys,
-                    total_translated_count=translated_count,
-                )
-            )
-
-    return ExcelImportPlan(
-        xlsx_path=paths[0],
-        file_plans=tuple(file_plans),
-        skipped_blank_rows=skipped_blank,
-        unchanged_rows=unchanged_rows,
-        errors=tuple(errors),
+    return build_transfer_plan(
+        root,
+        paths[0],
+        updates,
+        pre_errors=pre_errors,
+        overwrite_existing_values=overwrite_existing_values,
     )
 
 
-apply_json_import = apply_xlsx_import
+apply_json_import = apply_transfer_plan

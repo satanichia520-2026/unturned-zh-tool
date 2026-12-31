@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QSettings, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import FluentIcon, TransparentToolButton
 
 from .core.updater import RELEASES_PAGE_URL, UpdateInfo
-from .ui_style import get_active_palette, is_dark_mode, make_button
+from .preferences import AppPreferences
+from .ui_style import get_active_palette, make_button
 
 
 class UpdateDetailDialog(QDialog):
@@ -29,19 +30,20 @@ class UpdateDetailDialog(QDialog):
         parent: QWidget | None,
         info: UpdateInfo,
         settings: QSettings | None = None,
+        *,
+        preferences: AppPreferences | None = None,
     ) -> None:
         super().__init__(parent)
         self._info = info
-        self._settings = settings
+        self._prefs = preferences or (AppPreferences(settings, self) if settings is not None else None)
         self.setWindowTitle(f"发现新版本 {info.tag_name}")
         self.resize(560, 440)
-        self.setMinimumSize(440, 340)
+        self.setMinimumSize(460, 340)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        # Header card
         header = QFrame()
         header.setObjectName("aboutHero")
         h_layout = QVBoxLayout(header)
@@ -53,7 +55,7 @@ class UpdateDetailDialog(QDialog):
         title_lbl = QLabel(info.release_name or f"未转变者汉化 {info.tag_name}")
         title_lbl.setObjectName("heroTitle")
         new_badge = QLabel(info.tag_name)
-        new_badge.setObjectName("accentBadge")
+        new_badge.setObjectName("tintedBadge")
         title_row.addWidget(title_lbl, 1)
         title_row.addWidget(new_badge)
 
@@ -67,18 +69,20 @@ class UpdateDetailDialog(QDialog):
         h_layout.addWidget(meta_lbl)
         layout.addWidget(header)
 
-        # Release notes
         notes_title = QLabel("更新内容")
         notes_title.setObjectName("sectionTitle")
         layout.addWidget(notes_title)
 
+        pal = get_active_palette()
         self.notes_browser = QTextBrowser()
         self.notes_browser.setOpenExternalLinks(True)
+        self.notes_browser.document().setDefaultStyleSheet(
+            f"a {{ color: {pal.link_color}; text-decoration: underline; }}"
+        )
         notes_md = info.release_notes or "该版本暂未填写详细更新说明，可点击下方按钮前往 GitHub Release 页面查看。"
         self.notes_browser.setMarkdown(notes_md)
         layout.addWidget(self.notes_browser, 1)
 
-        # Action row
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         self.ignore_btn = make_button(
@@ -118,9 +122,8 @@ class UpdateDetailDialog(QDialog):
         self.accept()
 
     def _ignore_version(self) -> None:
-        if self._settings is not None:
-            self._settings.setValue("updates/ignored_version", self._info.latest_version)
-            self._settings.sync()
+        if self._prefs is not None:
+            self._prefs.set_ignored_update_version(self._info.latest_version)
         self.version_ignored.emit(self._info.latest_version)
         self.reject()
 
@@ -135,7 +138,7 @@ class UpdateNoticePopup(QFrame):
         super().__init__(parent)
         self._info: UpdateInfo | None = None
         self.setObjectName("updatePopup")
-        self.setFixedWidth(332)
+        self.setMinimumWidth(364)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
@@ -144,13 +147,14 @@ class UpdateNoticePopup(QFrame):
         head = QHBoxLayout()
         head.setSpacing(6)
         self.badge = QLabel("NEW")
-        self.badge.setObjectName("accentBadge")
+        self.badge.setObjectName("tintedBadge")
         self.title_label = QLabel("发现新版本")
-        self.title_label.setStyleSheet("font-weight: 700;")
+        self.title_label.setObjectName("sectionTitle")
         self.close_btn = TransparentToolButton(FluentIcon.CLOSE, self)
         self.close_btn.setFixedSize(26, 26)
-        self.close_btn.setToolTip("关闭提示")
-        self.close_btn.clicked.connect(self.hide)
+        self.close_btn.setToolTip("关闭提示 (Esc)")
+        self.close_btn.setAccessibleName("关闭更新提示")
+        self.close_btn.clicked.connect(self.dismiss)
         head.addWidget(self.badge)
         head.addWidget(self.title_label, 1)
         head.addWidget(self.close_btn)
@@ -173,16 +177,18 @@ class UpdateNoticePopup(QFrame):
         layout.addWidget(self.desc_label)
         layout.addLayout(actions)
 
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._esc_shortcut.setEnabled(False)
+        self._esc_shortcut.activated.connect(self.dismiss)
+
         self.apply_theme_style()
         self.hide()
 
     def apply_theme_style(self) -> None:
-        is_dark = is_dark_mode()
         pal = get_active_palette()
-        bg = "#2b2b30" if is_dark else "#ffffff"
-        fg = "#f3f4f6" if is_dark else "#0f172a"
         self.setStyleSheet(
-            f"QFrame#updatePopup {{ background: {bg}; color: {fg}; "
+            f"QFrame#updatePopup {{ background: {pal.card_bg}; color: {pal.text}; "
             f"border: 1.5px solid {pal.accent}; border-radius: 10px; }}"
         )
 
@@ -194,8 +200,13 @@ class UpdateNoticePopup(QFrame):
         self.desc_label.setText(f"当前 v{info.current_version} → 最新 {info.tag_name}{date_part}")
         self.adjustSize()
         self.reposition()
+        self._esc_shortcut.setEnabled(True)
         self.show()
         self.raise_()
+
+    def dismiss(self) -> None:
+        self._esc_shortcut.setEnabled(False)
+        self.hide()
 
     def reposition(self) -> None:
         parent = self.parentWidget()
@@ -203,25 +214,26 @@ class UpdateNoticePopup(QFrame):
             return
         self.adjustSize()
         margin_x = 18
-        margin_y = 20
+        # Offset above the standard bottom-right InfoBar toast area so the two never overlap
+        margin_y = 76
         x = max(12, parent.width() - self.width() - margin_x)
         y = max(12, parent.height() - self.height() - margin_y)
         self.move(x, y)
 
     def _on_view(self) -> None:
         info = self._info
-        self.hide()
+        self.dismiss()
         if info is not None:
             self.view_details_requested.emit(info)
 
     def _on_download(self) -> None:
         info = self._info
-        self.hide()
+        self.dismiss()
         if info is not None:
             QDesktopServices.openUrl(QUrl(info.html_url or RELEASES_PAGE_URL))
 
     def _on_ignore(self) -> None:
         info = self._info
-        self.hide()
+        self.dismiss()
         if info is not None:
             self.ignore_requested.emit(info.latest_version)

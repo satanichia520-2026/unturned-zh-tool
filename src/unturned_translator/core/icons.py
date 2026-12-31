@@ -253,22 +253,6 @@ def index_icons_categorized(folder: Path) -> tuple[dict[tuple[str, int], Path], 
     return by_cat, flat
 
 
-def index_icons(folder: Path, *, preferred_category: str | None = None) -> dict[int, Path]:
-    """Index unique numeric filename suffixes (legacy compatibility helper)."""
-    folder = Path(folder)
-    if not folder.is_dir():
-        raise ValueError(f"图片文件夹不存在：{folder}")
-
-    by_cat, flat = index_icons_categorized(folder)
-    if preferred_category:
-        merged = dict(flat)
-        for (cat, item_id), path in by_cat.items():
-            if cat == preferred_category:
-                merged[item_id] = path
-        return merged
-    return flat
-
-
 def find_icon_for_asset(
     icons_root: Path,
     *,

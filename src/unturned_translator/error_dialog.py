@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QDialog,
@@ -27,7 +27,48 @@ from .core.diagnostics import (
     log_error,
     suggest_troubleshooting_hint,
 )
-from .ui_style import make_button
+from .ui_style import make_button, monospace_font
+
+
+def prompt_export_diagnostic_log(
+    parent: QWidget | None,
+    report_text: str,
+    *,
+    prefix: str = "unturned-zh-error",
+    dialog_title: str = "导出诊断日志 (.log)",
+    done_title: str = "日志已导出",
+    done_body_template: str = "诊断日志已保存至：\n{path}\n\n可直接将该文件发送给开发者协助排查。",
+) -> Path | None:
+    """Shared save-file + open-folder flow for exporting diagnostic .log reports."""
+    default_dir = Path.home() / "Desktop"
+    if not default_dir.is_dir():
+        default_dir = Path.cwd()
+    default_path = str(default_dir / default_export_log_filename(prefix))
+    save_path, _ = QFileDialog.getSaveFileName(
+        parent,
+        dialog_title,
+        default_path,
+        "日志文件 (*.log);;文本文件 (*.txt)",
+    )
+    if not save_path:
+        return None
+    try:
+        out = export_diagnostic_log(Path(save_path), report_text)
+    except OSError as exc:
+        QMessageBox.warning(parent, "导出日志失败", str(exc))
+        return None
+
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Information)
+    box.setWindowTitle(done_title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(done_body_template.format(path=out))
+    open_btn = box.addButton("打开所在文件夹", QMessageBox.ButtonRole.ActionRole)
+    box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+    box.exec()
+    if box.clickedButton() is open_btn:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(out.parent)))
+    return out
 
 
 class ErrorDetailDialog(QDialog):
@@ -62,9 +103,9 @@ class ErrorDetailDialog(QDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        # Header summary card (PlainText so <br> / <color=...> are NEVER swallowed as HTML!)
+        # Header summary card (semantic red errorCard + PlainText so <br> / <color=...> are NEVER parsed as HTML)
         summary_card = QFrame()
-        summary_card.setObjectName("reviewCard")
+        summary_card.setObjectName("errorCard")
         sc_layout = QVBoxLayout(summary_card)
         sc_layout.setContentsMargins(14, 10, 14, 10)
         sc_layout.setSpacing(6)
@@ -95,25 +136,30 @@ class ErrorDetailDialog(QDialog):
             hc_layout.addWidget(hint_lbl)
             layout.addWidget(hint_card)
 
-        # Technical detail & location panel
+        # Technical detail & location panel (monospace for tracebacks & file paths)
         det_title = QLabel("错误详情与定位信息（可复制或导出 .log 文件发给开发者排查）")
         det_title.setObjectName("mutedHint")
         layout.addWidget(det_title)
 
         self.detail_edit = QPlainTextEdit()
         self.detail_edit.setReadOnly(True)
+        self.detail_edit.setFont(monospace_font())
         layout.addWidget(self.detail_edit, 1)
 
         # Privacy mask toggle
         self.sanitize_check = CheckBox("复制 / 导出日志时自动脱敏本机用户名路径（推荐，保护隐私）")
         self.sanitize_check.setChecked(True)
-        self.sanitize_check.toggled.connect(self._refresh_detail_view)
+        self.sanitize_check.toggled.connect(self._on_sanitize_toggled)
         layout.addWidget(self.sanitize_check)
 
         # Bottom action row
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         self.copy_btn = make_button("复制报错信息", self._copy_report, icon=FluentIcon.COPY)
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.timeout.connect(self._reset_copy_button)
+
         self.export_btn = make_button(
             "导出诊断日志 (.log)…",
             self._export_log,
@@ -149,43 +195,34 @@ class ErrorDetailDialog(QDialog):
             sanitize=self.sanitize_check.isChecked(),
         )
 
+    def _on_sanitize_toggled(self, _checked: bool) -> None:
+        self._reset_copy_button()
+        self._refresh_detail_view()
+
     def _refresh_detail_view(self) -> None:
         self.detail_edit.setPlainText(self.build_report(include_recent_logs=False))
+
+    def _reset_copy_button(self) -> None:
+        self._copy_reset_timer.stop()
+        self.copy_btn.setText("复制报错信息")
+        if hasattr(self.copy_btn, "setIcon"):
+            self.copy_btn.setIcon(FluentIcon.COPY)
 
     def _copy_report(self) -> None:
         clip = QGuiApplication.clipboard()
         if clip is not None:
             clip.setText(self.build_report(include_recent_logs=True))
-        self.copy_btn.setText("已复制 ✓")
+        self.copy_btn.setText("已复制")
+        if hasattr(self.copy_btn, "setIcon"):
+            self.copy_btn.setIcon(FluentIcon.ACCEPT)
+        self._copy_reset_timer.start(2200)
 
     def _export_log(self) -> None:
-        default_dir = Path.home() / "Desktop"
-        if not default_dir.is_dir():
-            default_dir = Path.cwd()
-        default_path = str(default_dir / default_export_log_filename("unturned-zh-error"))
-        save_path, _ = QFileDialog.getSaveFileName(
+        prompt_export_diagnostic_log(
             self,
-            "导出诊断日志 (.log)",
-            default_path,
-            "日志文件 (*.log);;文本文件 (*.txt)",
+            self.build_report(include_recent_logs=True),
+            prefix="unturned-zh-error",
         )
-        if not save_path:
-            return
-        try:
-            out = export_diagnostic_log(Path(save_path), self.build_report(include_recent_logs=True))
-        except OSError as exc:
-            QMessageBox.warning(self, "导出日志失败", str(exc))
-            return
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Information)
-        box.setWindowTitle("日志已导出")
-        box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setText(f"诊断日志已保存至：\n{out}\n\n可直接将该文件发送给开发者协助排查。")
-        open_btn = box.addButton("打开所在文件夹", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
-        box.exec()
-        if box.clickedButton() is open_btn:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(out.parent)))
 
 
 def show_error_dialog(

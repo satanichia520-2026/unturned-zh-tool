@@ -29,18 +29,22 @@ from qfluentwidgets import (
 )
 
 from .async_worker import BackgroundTaskRunner, LoadingBanner
-from .core.comparison import Change, FileDifference, compare_files, compare_folders
-from .core.diagnostics import consume_last_background_traceback
-from .core.key_comparison import KeyChange, compare_keys
-from .error_dialog import show_error_dialog
-from .core.migration import (
+from .core.comparison import (
+    Change,
     ComparisonInspection,
+    FileDifference,
+    KeyChange,
     RecommendedAction,
+    compare_and_inspect_files,
+    compare_and_inspect_folders,
+    compare_keys,
     copy_old_translation,
     direct_copy_candidates,
     inspect_differences,
 )
+from .error_dialog import show_error_dialog
 from .manual_page import ManualQueueItem
+from .preferences import AppPreferences
 from .ui_style import FlowLayout, disable_smooth_scroll, make_button, make_card, theme_brush
 
 
@@ -59,14 +63,19 @@ _FILTER_OPTIONS = (
 
 
 class ComparisonPage(QWidget):
+    open_manual_requested = Signal(list, str, str)  # list[ManualQueueItem], root_label, queue_title
+    send_to_workshop_requested = Signal(object, list, str)  # new_root: Path, diffs: list[FileDifference], summary_note
     notify_requested = Signal(str, str)
 
-    def __init__(self, manual_page=None, workshop_page=None, tabs=None, settings: QSettings | None = None) -> None:
+    def __init__(
+        self,
+        settings: QSettings | None = None,
+        *,
+        preferences: AppPreferences | None = None,
+    ) -> None:
         super().__init__()
-        self.manual_page = manual_page
-        self.workshop_page = workshop_page
-        self.tabs = tabs
-        self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
+        self._prefs = preferences or AppPreferences(settings, self)
+        self._settings = self._prefs.raw_settings
         self._runner = BackgroundTaskRunner(self)
         self._browse_buttons: list = []
         self._differences: list[FileDifference] = []
@@ -89,9 +98,10 @@ class ComparisonPage(QWidget):
         self.new_path = LineEdit()
         self.old_path.setPlaceholderText("选择旧版文件夹（含之前的汉化）")
         self.new_path.setPlaceholderText("选择新版文件夹（更新后的版本）")
-        if saved_old := str(self._settings.value("compare/old_path", "")):
+        saved_old, saved_new = self._prefs.compare_paths()
+        if saved_old:
             self.old_path.setText(saved_old)
-        if saved_new := str(self._settings.value("compare/new_path", "")):
+        if saved_new:
             self.new_path.setText(saved_new)
 
         form = QFormLayout()
@@ -110,23 +120,22 @@ class ComparisonPage(QWidget):
         # Responsive FlowLayout toolbar
         toolbar_card = make_card()
         toolbar_layout = FlowLayout(toolbar_card, margin=10, h_spacing=8, v_spacing=6)
-        self.run_button = make_button("开始对照", self._compare, variant="primary", icon=FluentIcon.SYNC)
+        self.run_button = make_button("开始对照", self.start_compare, variant="primary", icon=FluentIcon.SYNC)
         self.copy_old_button = make_button(
             "复制旧译到新版…",
-            self._copy_old_translations,
+            self.copy_old_translations,
             icon=FluentIcon.COPY,
             tooltip="对新旧英文完全无变化的文件，直接把旧版有效 Schinese.dat 复制到新版目录",
         )
         self.send_batch_button = make_button(
             "所选项送入批量处理",
-            self._send_to_workshop,
-            variant="primary",
+            self.send_to_workshop,
             icon=FluentIcon.FOLDER,
-            tooltip="将已勾选项目（未勾选则用当前筛选结果）导入“批量处理”页的目录树视图，便于继续筛选或导出 Excel",
+            tooltip="将已勾选项目（未勾选则用当前筛选结果）导入“批量处理”页的目录树视图，便于继续筛选或导出 Excel / JSON",
         )
         self.send_manual_button = make_button(
             "所选项送入人工汉化",
-            self._send_to_manual,
+            self.send_to_manual,
             icon=FluentIcon.EDIT,
             tooltip="将已勾选项目（未勾选则用当前选中行）直接打开到“人工汉化”页，显示旧版英文/旧版中文参考",
         )
@@ -146,7 +155,7 @@ class ComparisonPage(QWidget):
 
         self.search_input = SearchLineEdit()
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setPlaceholderText("按相对路径关键词筛选…")
+        self.search_input.setPlaceholderText("按相对路径关键词筛选… (Ctrl+F)")
         self.search_input.textChanged.connect(self._on_search_changed)
 
         self.filter_summary = QLabel("")
@@ -200,6 +209,7 @@ class ComparisonPage(QWidget):
         self.keys = TreeWidget()
         self.keys.setBorderVisible(True)
         self.keys.setBorderRadius(8)
+        disable_smooth_scroll(self.keys)
         self.keys.setHeaderLabels(("英文变化", "审核提示", "键", "旧版英文", "新版英文", "旧版中文", "新版中文"))
         self.keys.setRootIsDecorated(False)
         self.keys.setAlternatingRowColors(False)
@@ -218,7 +228,7 @@ class ComparisonPage(QWidget):
         self.splitter.setStretchFactor(0, 3)
         self.splitter.setStretchFactor(1, 2)
         self.splitter.setSizes([340, 210])
-        if saved_split := self._settings.value("compare/splitter"):
+        if saved_split := self._prefs.splitter_state("compare/splitter"):
             self.splitter.restoreState(saved_split)
 
         layout = QVBoxLayout(self)
@@ -264,7 +274,7 @@ class ComparisonPage(QWidget):
     def _browse(self, target: LineEdit) -> None:
         if self._runner.is_running:
             return
-        start_dir = target.text().strip() or str(self._settings.value("paths/unturned_workshop", ""))
+        start_dir = target.text().strip() or self._prefs.workshop_path_str()
         if self.mode.currentIndex() == 0:
             selected = QFileDialog.getExistingDirectory(self, "选择版本文件夹", start_dir)
         else:
@@ -274,14 +284,14 @@ class ComparisonPage(QWidget):
         if selected:
             target.setText(selected)
 
-    def _set_busy(self, busy: bool) -> None:
+    def _set_busy(self, busy: bool, *, action_label: str = "对照中…") -> None:
         self.mode.setEnabled(not busy)
         self.old_path.setEnabled(not busy)
         self.new_path.setEnabled(not busy)
         for btn in self._browse_buttons:
             btn.setEnabled(not busy)
         self.run_button.setEnabled(not busy)
-        self.run_button.setText("对照中…" if busy else "开始对照")
+        self.run_button.setText(action_label if busy else "开始对照")
         self.copy_old_button.setEnabled(not busy)
         self.send_batch_button.setEnabled(not busy)
         self.send_manual_button.setEnabled(not busy)
@@ -302,7 +312,7 @@ class ComparisonPage(QWidget):
         self.old_path.setPlaceholderText("选择旧版文件夹" if self.mode.currentIndex() == 0 else "选择旧版 English.dat")
         self.new_path.setPlaceholderText("选择新版文件夹" if self.mode.currentIndex() == 0 else "选择新版 English.dat")
 
-    def _compare(self) -> None:
+    def start_compare(self) -> None:
         if self._runner.is_running:
             return
         if not self.old_path.text().strip() or not self.new_path.text().strip():
@@ -323,26 +333,25 @@ class ComparisonPage(QWidget):
 
         def _work(progress_cb, cancel_check):
             if folder_mode:
-                diffs = compare_folders(old, new, progress_cb=progress_cb, cancel_check=cancel_check)
+                inspections = compare_and_inspect_folders(old, new, progress_cb=progress_cb, cancel_check=cancel_check)
                 new_root = new
             else:
-                diffs = [compare_files(old, new)]
+                inspections = [compare_and_inspect_files(old, new)]
                 new_root = new.parent
-            inspections = inspect_differences(diffs, progress_cb=progress_cb, cancel_check=cancel_check)
+            diffs = [item.difference for item in inspections]
             return diffs, inspections, new_root
 
         def _done(payload) -> None:
             diffs, inspections, new_root = payload
             self.loading_banner.finish()
             self._set_busy(False)
-            self._settings.setValue("compare/old_path", str(old))
-            self._settings.setValue("compare/new_path", str(new))
+            self._prefs.set_compare_paths(str(old), str(new))
             self._last_new_root = new_root
             self._differences = diffs
             self._apply_inspections(inspections)
             self.notify_requested.emit(f"版本对照完成：共比对 {len(diffs)} 个文件", "success")
 
-        def _fail(message: str) -> None:
+        def _fail(message: str, tb_text: str = "") -> None:
             self.loading_banner.finish()
             self._set_busy(False)
             show_error_dialog(
@@ -350,7 +359,7 @@ class ComparisonPage(QWidget):
                 "版本对照失败",
                 message,
                 context={"旧版路径": str(old), "新版路径": str(new), "对照模式": self.mode.currentText()},
-                tb_text=consume_last_background_traceback(),
+                tb_text=tb_text,
                 area="Comparison",
             )
 
@@ -370,8 +379,61 @@ class ComparisonPage(QWidget):
     def wait_for_compare(self, timeout_ms: int = 10000) -> bool:
         return self._runner.wait_until_idle(timeout_ms)
 
+    def wait_for_task(self, timeout_ms: int = 10000) -> bool:
+        return self._runner.wait_until_idle(timeout_ms)
+
     def refresh_theme(self) -> None:
-        self._apply_filter()
+        """Update status tints in-place without clearing selection, scroll offset, or the key-diff panel."""
+        danger_brush = theme_brush("danger")
+        warning_brush = theme_brush("warning")
+        success_brush = theme_brush("success")
+        orange_brush = theme_brush("orange")
+        info_brush = theme_brush("info")
+        clear_brush = QBrush()
+
+        self.results.blockSignals(True)
+        try:
+            for idx in range(self.results.topLevelItemCount()):
+                row = self.results.topLevelItem(idx)
+                inspection = row.data(1, Qt.ItemDataRole.UserRole)
+                if inspection is None:
+                    continue
+                diff = inspection.difference
+                tint = clear_brush
+                if inspection.action is RecommendedAction.NEEDS_CHECK:
+                    tint = danger_brush
+                elif diff.change is Change.MODIFIED:
+                    tint = warning_brush
+                elif inspection.can_direct_copy:
+                    tint = success_brush
+                elif inspection.action is RecommendedAction.OLD_UNTRANSLATED:
+                    tint = orange_brush
+                elif diff.change is Change.ADDED:
+                    tint = info_brush
+                row.setBackground(1, tint)
+                row.setBackground(6, tint)
+        finally:
+            self.results.blockSignals(False)
+
+        self.keys.blockSignals(True)
+        try:
+            for idx in range(self.keys.topLevelItemCount()):
+                krow = self.keys.topLevelItem(idx)
+                kchange = krow.data(0, Qt.ItemDataRole.UserRole)
+                ktint = self._key_change_tint(kchange)
+                krow.setBackground(0, ktint if ktint is not None else clear_brush)
+        finally:
+            self.keys.blockSignals(False)
+
+    @staticmethod
+    def _key_change_tint(change: KeyChange | None) -> QBrush | None:
+        if change is KeyChange.CHANGED:
+            return theme_brush("warning")
+        if change is KeyChange.ADDED:
+            return theme_brush("info")
+        if change is KeyChange.DELETED:
+            return theme_brush("danger")
+        return None
 
     def _refresh_inspections(self) -> None:
         self._apply_inspections(inspect_differences(self._differences))
@@ -504,20 +566,6 @@ class ComparisonPage(QWidget):
             self.results.setUpdatesEnabled(True)
         self._update_filter_summary()
 
-    @staticmethod
-    def _row_tint(inspection: ComparisonInspection) -> QBrush | None:
-        if inspection.action is RecommendedAction.NEEDS_CHECK:
-            return theme_brush("danger")
-        if inspection.difference.change is Change.MODIFIED:
-            return theme_brush("warning")
-        if inspection.difference.change is Change.ADDED:
-            return theme_brush("success")
-        if inspection.can_direct_copy:
-            return theme_brush("info")
-        if inspection.action is RecommendedAction.OLD_UNTRANSLATED:
-            return theme_brush("orange")
-        return None
-
     def _on_result_check_changed(self, item: QTreeWidgetItem, column: int) -> None:
         if column != 0:
             return
@@ -582,13 +630,19 @@ class ComparisonPage(QWidget):
                 entry.old_chinese or "", entry.new_chinese or "",
             )
             row = QTreeWidgetItem(values)
+            row.setData(0, Qt.ItemDataRole.UserRole, entry.change)
+            ktint = self._key_change_tint(entry.change)
+            if ktint is not None:
+                row.setBackground(0, ktint)
             for column, value in enumerate(values):
                 row.setToolTip(column, value)
             self.keys.addTopLevelItem(row)
         for col in (0, 1, 2):
             self.keys.resizeColumnToContents(col)
 
-    def _copy_old_translations(self) -> None:
+    def copy_old_translations(self) -> None:
+        if self._runner.is_running:
+            return
         if not self._differences:
             QMessageBox.information(self, "先进行对照", "请先完成版本对照。")
             return
@@ -620,7 +674,7 @@ class ComparisonPage(QWidget):
                 return
             targets = [(item.difference, item.has_new_chinese) for item in eligible]
         else:
-            candidates = direct_copy_candidates(self._differences)
+            candidates = direct_copy_candidates(self._inspections)
             if not candidates:
                 QMessageBox.information(
                     self,
@@ -637,19 +691,62 @@ class ComparisonPage(QWidget):
                 return
             targets = [(diff, False) for diff in candidates]
 
-        success = 0
-        errors: list[str] = []
-        for diff, allow_overwrite in targets:
-            try:
-                copy_old_translation(diff, overwrite=allow_overwrite)
-                success += 1
-            except (OSError, ValueError) as exc:
-                errors.append(f"{diff.relative_path}: {exc}")
+        diffs_snapshot = list(self._differences)
+        self._set_busy(True, action_label="复制中…")
+        self.loading_banner.start(f"正在复制 {len(targets)} 个旧版 Schinese.dat 到新版目录…")
 
-        self._refresh_inspections()
-        self.summary.setText(
-            f"旧译复制完成：成功 {success}，失败 {len(errors)}。"
-            + (" 前几个失败项：" + "; ".join(errors[:3]) if errors else "")
+        def _work(progress_cb, cancel_check):
+            success = 0
+            errors: list[str] = []
+            total = len(targets)
+            for idx, (diff, allow_overwrite) in enumerate(targets, 1):
+                if cancel_check():
+                    break
+                try:
+                    copy_old_translation(diff, overwrite=allow_overwrite)
+                    success += 1
+                except (OSError, ValueError) as exc:
+                    errors.append(f"{diff.relative_path}: {exc}")
+                if idx == total or idx % 20 == 0:
+                    progress_cb(idx, total, f"正在复制旧译：{idx} / {total}")
+            refreshed = inspect_differences(diffs_snapshot, progress_cb=progress_cb, cancel_check=cancel_check)
+            return success, errors, refreshed
+
+        def _done(payload) -> None:
+            success, errors, refreshed = payload
+            self.loading_banner.finish()
+            self._set_busy(False)
+            self._apply_inspections(refreshed)
+            self.summary.setText(
+                f"旧译复制完成：成功 {success}，失败 {len(errors)}。"
+                + (" 前几个失败项：" + "; ".join(errors[:3]) if errors else "")
+            )
+            self.notify_requested.emit(f"旧译复制完成：成功 {success} 个", "success")
+
+        def _fail(message: str, tb_text: str = "") -> None:
+            self.loading_banner.finish()
+            self._set_busy(False)
+            show_error_dialog(
+                self,
+                "复制旧译失败",
+                message,
+                context={"目标文件数": len(targets)},
+                tb_text=tb_text,
+                area="ComparisonCopy",
+            )
+
+        def _cancelled() -> None:
+            self.loading_banner.finish()
+            self._set_busy(False)
+            self._refresh_inspections()
+            self.notify_requested.emit("已停止旧译复制", "warning")
+
+        self._runner.start(
+            _work,
+            on_progress=self.loading_banner.update_progress,
+            on_finished=_done,
+            on_failed=_fail,
+            on_cancelled=_cancelled,
         )
 
     def _on_result_double_clicked(self, item: QTreeWidgetItem, column: int) -> None:
@@ -658,11 +755,9 @@ class ComparisonPage(QWidget):
         diff: FileDifference | None = item.data(0, Qt.ItemDataRole.UserRole)
         if diff is None:
             return
-        self._open_differences_in_manual([diff])
+        self._emit_open_manual([diff])
 
-    def _send_to_manual(self) -> None:
-        if self.manual_page is None:
-            return
+    def send_to_manual(self) -> None:
         checked = [item.difference for item in self._checked_inspections() if item.difference.new_path is not None]
         if not checked:
             current = self.results.currentItem()
@@ -673,24 +768,18 @@ class ComparisonPage(QWidget):
         if not checked:
             QMessageBox.information(self, "请选择项目", "请勾选一个或多个新版文件，或先选中结果中的一行。")
             return
-        self._open_differences_in_manual(checked)
+        self._emit_open_manual(checked)
 
-    def _open_differences_in_manual(self, diffs: list[FileDifference]) -> None:
-        if self.manual_page is None:
-            return
+    def _emit_open_manual(self, diffs: list[FileDifference]) -> None:
         valid = [d for d in diffs if d.new_path is not None]
         if not valid:
             QMessageBox.information(self, "无法跳转", "已删除文件没有新版 English.dat。")
             return
         items = [ManualQueueItem(d.new_path, d.relative_path, d) for d in valid]
         root_label = str(self._last_new_root or valid[0].new_path.parent)
-        opened = self.manual_page.open_queue(items, current_index=0, root_label=root_label, queue_title="版本对照队列")
-        if opened and self.tabs is not None:
-            self.tabs.setCurrentWidget(self.manual_page)
+        self.open_manual_requested.emit(items, root_label, "版本对照队列")
 
-    def _send_to_workshop(self) -> None:
-        if self.workshop_page is None:
-            return
+    def send_to_workshop(self) -> None:
         if not self._inspections:
             QMessageBox.information(self, "先进行对照", "请先完成版本对照。")
             return
@@ -705,13 +794,8 @@ class ComparisonPage(QWidget):
             QMessageBox.information(self, "没有可送入项目", "勾选或筛选结果中没有包含新版 English.dat 的文件。")
             return
         new_root = self._last_new_root or targets[0].new_path.parent
-        loaded = self.workshop_page.load_comparison_items(
-            new_root,
-            targets,
-            summary_note=f"当前视图：来自“版本对照”导入的{source_desc}（左侧目录树仅展示相关目录）。",
-        )
-        if loaded and self.tabs is not None:
-            self.tabs.setCurrentWidget(self.workshop_page)
+        summary_note = f"当前视图：来自“版本对照”导入的{source_desc}（左侧目录树仅展示相关目录）。"
+        self.send_to_workshop_requested.emit(new_root, targets, summary_note)
 
     def focus_search(self) -> None:
         self.search_input.setFocus()
@@ -726,6 +810,7 @@ class ComparisonPage(QWidget):
 
         self.send_manual_button.setToolTip(f"将勾选或当前选中的条目送入人工汉化{_fmt('pages.open_manual')}")
         self.run_button.setToolTip(f"执行新旧版本对照{_fmt('global.scan_refresh')}")
+        self.search_input.setPlaceholderText(f"按相对路径关键词筛选…{_fmt('global.focus_search')}")
 
     def closeEvent(self, event) -> None:
         self._runner.stop_and_wait(2000)
@@ -733,5 +818,5 @@ class ComparisonPage(QWidget):
 
     def persist_before_close(self) -> None:
         self._runner.stop_and_wait(2000)
-        self._settings.setValue("compare/splitter", self.splitter.saveState())
-        self._settings.sync()
+        self._prefs.set_splitter_state("compare/splitter", self.splitter.saveState())
+        self._prefs.sync()

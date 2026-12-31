@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSettings, Signal
-from PySide6.QtGui import QBrush, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QBrush, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -27,28 +26,20 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import FluentIcon, LineEdit, TableWidget, TogglePushButton
 
+from .asset_media import IconLibrary, SingleAssetMediaLoader
 from .async_worker import BackgroundTaskRunner, LoadingBanner
-from .core.comparison import FileDifference
+from .core.comparison import FileDifference, KeyChange, KeyDifference, compare_keys
 from .core.dat import read_dat
-from .core.diagnostics import consume_last_background_traceback
 from .core.export import preview_save, save_schinese
 from .core.icons import (
     detect_icon_category,
-    find_icon_for_asset,
-    icon_save_path,
-    index_icons_by_guid,
-    index_icons_categorized,
     item_guid_for_localization,
     item_id_for_localization,
-    normalize_guid,
 )
-from .core.key_comparison import KeyChange, KeyDifference, compare_keys
-from .core.steam import default_icons_save_dir
-from .core.unity_assets import resolve_asset_preview
 from .core.workshop import scan_workshop_entries
 from .error_dialog import show_error_dialog
-from .icon_renderer import get_shared_icon_renderer, prepare_icon_render
-from .model_viewer import Model3DPreviewPanel
+from .model_viewer import ImagePreview, Model3DPreviewPanel
+from .preferences import AppPreferences
 from .ui_style import FlowLayout, disable_smooth_scroll, make_button, make_card, theme_brush
 
 
@@ -59,50 +50,27 @@ class ManualQueueItem:
     difference: FileDifference | None = None
 
 
-class ImagePreview(QLabel):
-    def __init__(self) -> None:
-        super().__init__("无图片")
-        self._source_pixmap = QPixmap()
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumHeight(140)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-
-    def set_source_pixmap(self, pixmap: QPixmap) -> None:
-        self._source_pixmap = pixmap
-        self._fit_pixmap()
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._fit_pixmap()
-
-    def _fit_pixmap(self) -> None:
-        if self._source_pixmap.isNull():
-            self.setPixmap(QPixmap())
-            self.setText("无图片")
-        else:
-            self.setText("")
-            target = self.size()
-            if target.width() > 8 and target.height() > 8:
-                self.setPixmap(
-                    self._source_pixmap.scaled(
-                        target,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
-
-
 class ManualPage(QWidget):
     file_saved = Signal(Path)
     icons_saved = Signal()
     notify_requested = Signal(str, str)
 
-    def __init__(self, settings: QSettings | None = None) -> None:
+    def __init__(
+        self,
+        settings: QSettings | None = None,
+        *,
+        preferences: AppPreferences | None = None,
+    ) -> None:
         super().__init__()
-        self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
+        self._prefs = preferences or AppPreferences(settings, self)
+        self._settings = self._prefs.raw_settings
         self._runner = BackgroundTaskRunner(self)
-        self._asset_runner = BackgroundTaskRunner(self)
-        self._asset_request_seq = 0
+        self._icon_library = IconLibrary()
+        self._media_loader = SingleAssetMediaLoader(self)
+        self._media_loader.loaded.connect(self._on_media_loaded)
+        self._media_loader.failed.connect(self._on_media_failed)
+        self._active_media_req_id = 0
+        self._active_media_meta: tuple[str, str, int | None] = ("", "", None)
         self._queue: list[ManualQueueItem] = []
         self._queue_index = -1
         self._queue_label = ""
@@ -111,10 +79,6 @@ class ManualPage(QWidget):
         self._active_review: dict[str, KeyDifference] = {}
         self._dirty = False
         self._loading_entry = False
-        self._icon_cache_dir: str = ""
-        self._icon_cache: dict[int, Path] = {}
-        self._icon_cache_by_cat: dict[tuple[str, int], Path] = {}
-        self._icon_cache_by_guid: dict[str, Path] = {}
         self._preferred_preview_tab = "3d"  # "3d" | "2d"
 
         # Collapsible path card (Icons path moved to Settings page)
@@ -134,18 +98,18 @@ class ManualPage(QWidget):
         self.path_settings.setLayout(path_form)
         self.path_settings.setHidden(True)
 
-        self.path_toggle = TogglePushButton("文件路径设置 ▸")
+        self.path_toggle = TogglePushButton(FluentIcon.CHEVRON_RIGHT, "文件路径设置")
         self.path_toggle.setCheckable(True)
         self.path_toggle.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.path_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.path_toggle.toggled.connect(self._toggle_paths)
 
-        # Responsive FlowLayout toolbar
+        # Responsive FlowLayout toolbar (single primary CTA: 保存 Schinese.dat)
         toolbar_card = make_card()
         toolbar_layout = FlowLayout(toolbar_card, margin=10, h_spacing=8, v_spacing=6)
         self.open_folder_button = make_button("打开文件夹…", self._choose_folder, icon=FluentIcon.FOLDER, tooltip="按路径顺序打开目录内所有 English.dat")
-        self.reload_button = make_button("重新载入", self._reload_current, icon=FluentIcon.SYNC, tooltip="重新读取当前 English.dat 和 Schinese.dat")
-        self.prev_button = make_button("上一份", lambda: self._move_queue(-1), icon=FluentIcon.LEFT_ARROW)
+        self.reload_button = make_button("重新载入", self.reload_current, icon=FluentIcon.SYNC, tooltip="重新读取当前 English.dat 和 Schinese.dat")
+        self.prev_button = make_button("上一份", self.prev_file, icon=FluentIcon.LEFT_ARROW)
         self.save_button = make_button(
             "保存 Schinese.dat",
             self.save_current,
@@ -155,10 +119,9 @@ class ManualPage(QWidget):
         )
         self.next_button = make_button(
             "保存并下一份",
-            lambda: self._move_queue(1),
-            variant="primary",
+            self.save_and_next,
             icon=FluentIcon.RIGHT_ARROW,
-            tooltip="有修改时先保存，再自动切换到队列中的下一份文件",
+            tooltip="先保存当前修改，再自动切换到队列中的下一份文件",
         )
         for btn in (self.open_folder_button, self.reload_button, self.prev_button, self.save_button, self.next_button):
             toolbar_layout.addWidget(btn)
@@ -276,7 +239,8 @@ class ManualPage(QWidget):
         self.source_text.setPlaceholderText("选择左侧条目后在此完整显示英文原文（可复制）")
 
         self.translation_text = QPlainTextEdit()
-        self.translation_text.setPlaceholderText("输入中文译文；界面内自动换行，保存为 DAT 单行文本（可使用 <br> 控制游戏内换行）")
+        self.translation_text.setPlaceholderText("请先在上方打开文件夹或单文件，再选择左侧条目输入中文译文（可用 <br> 换行）")
+        self.translation_text.setEnabled(False)
         self.translation_text.textChanged.connect(self._edit_translation)
 
         source_panel = QWidget()
@@ -360,7 +324,7 @@ class ManualPage(QWidget):
             ("manual/main_splitter", self.main_splitter),
             ("manual/editor_splitter", self.editor_splitter),
         ):
-            saved = self._settings.value(key)
+            saved = self._prefs.splitter_state(key)
             if saved:
                 splitter.restoreState(saved)
 
@@ -387,9 +351,19 @@ class ManualPage(QWidget):
             self.entries.selectRow(nxt)
             self.translation_text.setFocus()
 
+    def prev_file(self) -> None:
+        self._move_queue(-1, auto_save=False)
+
+    def next_file(self) -> None:
+        self._move_queue(1, auto_save=False)
+
     def save_and_next(self) -> None:
-        if self.save_current():
-            self._move_queue(1)
+        if self._queue_index < 0 or not self._queue:
+            QMessageBox.information(self, "未打开队列", "请先打开文件夹，或从“批量处理”/“版本对照”导入文件。")
+            return
+        if self._dirty and not self.save_current():
+            return
+        self._move_queue(1, auto_save=False)
 
     def toggle_preview_mode(self) -> None:
         if self.btn_mode_3d.isVisible() and self.btn_mode_2d.isVisible():
@@ -409,6 +383,10 @@ class ManualPage(QWidget):
         toggle_hint = _fmt("manual.toggle_preview")
         self.btn_mode_3d.setToolTip(f"显示从 .masterbundle / .unity3d 解析的 3D 模型{toggle_hint}")
         self.btn_mode_2d.setToolTip(f"显示本地 Icons 目录中对应物品 ID 的 2D 图片{toggle_hint}")
+        step_prev = display_sequence(bindings.get("manual.prev_entry", ""))
+        step_next = display_sequence(bindings.get("manual.next_entry", ""))
+        if step_prev or step_next:
+            self.entries.setToolTip(f"快捷键切换条目：{step_prev or '—'} / {step_next or '—'}")
 
     def _path_row(self, field: LineEdit, browse) -> QWidget:
         widget = QWidget()
@@ -421,20 +399,7 @@ class ManualPage(QWidget):
 
     def _toggle_paths(self, expanded: bool) -> None:
         self.path_settings.setHidden(not expanded)
-        self.path_toggle.setText("文件路径设置 ▾" if expanded else "文件路径设置 ▸")
-
-    def _read_bool_pref(self, key: str, default: bool) -> bool:
-        val = self._settings.value(key, default)
-        if isinstance(val, bool):
-            return val
-        return str(val).strip().lower() in {"1", "true", "yes", "on"}
-
-    def _configured_icons_dir(self) -> str:
-        configured = str(self._settings.value("paths/icons_dir", "") or self._settings.value("manual/icons", "")).strip()
-        if configured:
-            return configured
-        base_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path.cwd()
-        return str(default_icons_save_dir(app_dir=base_dir, create=True))
+        self.path_toggle.setIcon(FluentIcon.CHEVRON_DOWN_MED if expanded else FluentIcon.CHEVRON_RIGHT)
 
     def _switch_preview_tab(self, tab: str) -> None:
         self._preferred_preview_tab = "2d" if tab == "2d" else "3d"
@@ -447,12 +412,9 @@ class ManualPage(QWidget):
         self.btn_mode_2d.setChecked(not is_3d)
 
     def apply_preview_settings(self) -> None:
-        en_3d = self._read_bool_pref("prefs/preview_3d", True)
-        en_2d = self._read_bool_pref("prefs/preview_icons", True)
-        self._icon_cache_dir = ""
-        self._icon_cache = {}
-        self._icon_cache_by_cat = {}
-        self._icon_cache_by_guid = {}
+        en_3d = self._prefs.preview_3d_enabled()
+        en_2d = self._prefs.preview_icons_enabled()
+        self._icon_library.reload(self._prefs.icons_dir(create=True), force=True)
 
         if not en_3d and not en_2d:
             self.right_card.setHidden(True)
@@ -490,7 +452,7 @@ class ManualPage(QWidget):
     def _choose_folder(self) -> None:
         if self._runner.is_running:
             return
-        start_dir = self.folder_path.text().strip() or str(self._settings.value("paths/unturned_workshop", ""))
+        start_dir = self.folder_path.text().strip() or self._prefs.workshop_path_str()
         selected = QFileDialog.getExistingDirectory(self, "选择要顺序汉化的文件夹", start_dir)
         if not selected:
             return
@@ -513,7 +475,7 @@ class ManualPage(QWidget):
             self.open_queue(items, root_label=str(root), queue_title="文件夹队列")
             self.notify_requested.emit(f"已加载文件夹队列（共 {len(items)} 份）", "success")
 
-        def _fail(message: str) -> None:
+        def _fail(message: str, tb_text: str = "") -> None:
             self.loading_banner.finish()
             self.open_folder_button.setEnabled(True)
             self.open_folder_button.setText("打开文件夹…")
@@ -522,7 +484,7 @@ class ManualPage(QWidget):
                 "无法打开文件夹",
                 message,
                 context={"目标文件夹": str(root)},
-                tb_text=consume_last_background_traceback(),
+                tb_text=tb_text,
                 area="ManualPage",
             )
 
@@ -578,7 +540,7 @@ class ManualPage(QWidget):
         index = current_index if 0 <= current_index < len(items) else 0
         return self._load_queue_index(index)
 
-    def _reload_current(self) -> None:
+    def reload_current(self) -> None:
         if self._queue_index < 0:
             text = self.english_path.text().strip()
             if text:
@@ -695,43 +657,28 @@ class ManualPage(QWidget):
         return "已译", None, ""
 
     def _update_item_preview(self, source: Path) -> None:
-        en_3d = self._read_bool_pref("prefs/preview_3d", True)
-        en_2d = self._read_bool_pref("prefs/preview_icons", True)
+        en_3d = self._prefs.preview_3d_enabled()
+        en_2d = self._prefs.preview_icons_enabled()
         item_id = item_id_for_localization(source)
         item_guid = item_guid_for_localization(source)
         self.item_id_label.setText(f"物品 ID：{item_id}" if item_id is not None else "物品 ID：未关联")
 
-        game_dir_text = str(self._settings.value("paths/unturned_game", "")).strip()
-        ws_dir_text = str(self._settings.value("paths/unturned_workshop", "")).strip()
-        game_root = Path(game_dir_text) if game_dir_text else None
-        ws_root = Path(ws_dir_text) if ws_dir_text else None
+        game_root = self._prefs.game_path()
+        ws_root = self._prefs.workshop_path()
         category = detect_icon_category(source, game_root=game_root, workshop_root=ws_root)
 
-        # 1. 2D Icons preview (check flat GUID save dir first, auto-render on miss)
         self.image.set_source_pixmap(QPixmap())
         self.image.setToolTip("")
-        icons_dir = self._configured_icons_dir()
+        icons_root = self._prefs.icons_dir(create=True)
         found_2d = False
-        if en_2d and icons_dir:
-            icons_root = Path(icons_dir)
-            if icons_dir != self._icon_cache_dir:
-                if icons_root.is_dir():
-                    self._icon_cache_by_guid = index_icons_by_guid(icons_root)
-                    self._icon_cache_by_cat, self._icon_cache = index_icons_categorized(icons_root)
-                else:
-                    self._icon_cache_by_guid = {}
-                    self._icon_cache_by_cat, self._icon_cache = {}, {}
-                self._icon_cache_dir = icons_dir
-            icon_path = find_icon_for_asset(
-                icons_root,
+        if en_2d:
+            self._icon_library.reload(icons_root)
+            icon_path = self._icon_library.resolve(
                 asset_guid=item_guid,
                 category=category,
                 asset_folder_name=source.parent.name,
                 asset_id=item_id,
                 asset_path=source.parent,
-                by_guid=self._icon_cache_by_guid,
-                by_cat=self._icon_cache_by_cat,
-                flat=self._icon_cache,
             )
             if icon_path and icon_path.is_file():
                 pixmap = QPixmap(str(icon_path))
@@ -740,11 +687,9 @@ class ManualPage(QWidget):
                     self.image.setToolTip(str(icon_path))
                     found_2d = True
 
-        # 2. 3D Asset preview (and automatic offline 2D icon rendering when 2D icon is missing)
-        self._asset_request_seq += 1
-        req_id = self._asset_request_seq
-        need_render_2d = en_2d and not found_2d and bool(icons_dir)
+        need_render_2d = en_2d and not found_2d
         if not en_3d and not need_render_2d:
+            self._media_loader.cancel_pending()
             self.model_viewer.show_message("已在设置中关闭 3D 资产预览")
             return
 
@@ -753,63 +698,47 @@ class ManualPage(QWidget):
         else:
             self.model_viewer.show_message("已在设置中关闭 3D 资产预览")
 
-        def _launch() -> None:
-            if req_id != self._asset_request_seq:
-                return
+        self._active_media_meta = (item_guid, category, item_id)
+        self._active_media_req_id = self._media_loader.request(
+            anchor_path=source,
+            asset_guid=item_guid,
+            asset_folder_name=source.parent.name,
+            asset_id=item_id,
+            asset_path=source.parent,
+            category=category,
+            game_root=game_root,
+            icons_root=icons_root if need_render_2d else None,
+            need_3d=en_3d,
+            need_render_2d=need_render_2d,
+        )
 
-            def _work(_progress_cb, _cancel_check):
-                data = resolve_asset_preview(source, game_root=game_root)
-                prepared = prepare_icon_render(data) if (need_render_2d and data is not None) else None
-                return data, prepared
+    def _on_media_loaded(self, req_id: int, asset_data, img, dest, _record_key: str) -> None:
+        if req_id != self._active_media_req_id:
+            return
+        if self._prefs.preview_3d_enabled():
+            self.model_viewer.set_asset(asset_data)
+        if img is not None and not img.isNull() and dest is not None:
+            pix = QPixmap.fromImage(img)
+            if not pix.isNull():
+                self.image.set_source_pixmap(pix)
+                self.image.setToolTip(f"{dest}（离线自动生成）")
+            item_guid, category, item_id = self._active_media_meta
+            self._icon_library.register_saved(dest, asset_guid=item_guid, category=category, asset_id=item_id)
+            self._prefs.notify_icons_saved()
+            self.icons_saved.emit()
 
-            def _done(payload) -> None:
-                if req_id != self._asset_request_seq:
-                    return
-                asset_data, prepared = payload
-                if en_3d:
-                    self.model_viewer.set_asset(asset_data)
-                if need_render_2d and prepared is not None and icons_dir:
-                    dest = icon_save_path(
-                        Path(icons_dir),
-                        asset_guid=item_guid,
-                        asset_folder_name=source.parent.name,
-                        asset_id=item_id,
-                        asset_path=source.parent,
-                        category=category,
-                    )
-                    img = get_shared_icon_renderer().render_prepared_and_queue_save(prepared, dest)
-                    if img is not None and not img.isNull():
-                        pix = QPixmap.fromImage(img)
-                        if not pix.isNull():
-                            self.image.set_source_pixmap(pix)
-                            self.image.setToolTip(f"{dest}（离线自动生成）")
-                        norm_guid = normalize_guid(item_guid)
-                        if norm_guid:
-                            self._icon_cache_by_guid[norm_guid] = dest
-                        if item_id is not None and item_id > 0:
-                            self._icon_cache_by_cat[(category, item_id)] = dest
-                        self.icons_saved.emit()
-
-            def _fail(msg: str) -> None:
-                if req_id != self._asset_request_seq:
-                    return
-                if en_3d:
-                    self.model_viewer.show_message(f"3D 资产加载失败：{msg}")
-
-            if not self._asset_runner.start(_work, on_finished=_done, on_failed=_fail):
-                # Previous extraction is still finishing (e.g. first MasterBundle load); retry shortly
-                from PySide6.QtCore import QTimer
-
-                QTimer.singleShot(120, _launch)
-
-        _launch()
+    def _on_media_failed(self, req_id: int, msg: str) -> None:
+        if req_id != self._active_media_req_id:
+            return
+        if self._prefs.preview_3d_enabled():
+            self.model_viewer.show_message(f"3D 资产加载失败：{msg}")
 
     def _update_queue_banner(self) -> None:
         if self._queue_index < 0 or not self._queue:
             self.queue_summary.setText("未打开队列：可从“批量处理”或“版本对照”跳入，或点击“打开文件夹…”。")
             return
         current = self._queue[self._queue_index]
-        dirty_mark = "  ● 未保存" if self._dirty else ""
+        dirty_mark = "  [未保存]" if self._dirty else ""
         self.queue_summary.setText(
             f"{self._queue_label}：第 {self._queue_index + 1} / {len(self._queue)} 份  ｜  "
             f"当前：{current.relative_path}{dirty_mark}"
@@ -989,14 +918,14 @@ class ManualPage(QWidget):
             return self.save_current()
         return clicked is discard_btn
 
-    def _move_queue(self, direction: int) -> None:
+    def _move_queue(self, direction: int, *, auto_save: bool = False) -> None:
         if self._queue_index < 0 or not self._queue:
             QMessageBox.information(self, "未打开队列", "请先打开文件夹，或从“批量处理”/“版本对照”导入文件。")
             return
-        if direction > 0 and self._dirty:
+        if auto_save and self._dirty:
             if not self.save_current():
                 return
-        elif direction < 0 and not self._confirm_unsaved_before_switch():
+        elif not self._confirm_unsaved_before_switch():
             return
         next_index = self._queue_index + direction
         if not 0 <= next_index < len(self._queue):
@@ -1006,15 +935,15 @@ class ManualPage(QWidget):
 
     def closeEvent(self, event) -> None:
         self._runner.stop_and_wait(2000)
-        self._asset_runner.stop_and_wait(2000)
+        self._media_loader.stop_and_wait(2000)
         super().closeEvent(event)
 
     def persist_before_close(self) -> bool:
         self._runner.stop_and_wait(2000)
-        self._asset_runner.stop_and_wait(2000)
+        self._media_loader.stop_and_wait(2000)
         if not self._confirm_unsaved_before_switch():
             return False
-        self._settings.setValue("manual/main_splitter", self.main_splitter.saveState())
-        self._settings.setValue("manual/editor_splitter", self.editor_splitter.saveState())
-        self._settings.sync()
+        self._prefs.set_splitter_state("manual/main_splitter", self.main_splitter.saveState())
+        self._prefs.set_splitter_state("manual/editor_splitter", self.editor_splitter.saveState())
+        self._prefs.sync()
         return True

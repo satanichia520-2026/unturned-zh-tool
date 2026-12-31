@@ -687,11 +687,6 @@ def _extract_prefab_raw_and_hooks(
     return collected, hooks
 
 
-def _extract_prefab_submeshes(go_pptr: Any) -> list[SubMeshData]:
-    raw, _hooks = _extract_prefab_raw_and_hooks(go_pptr)
-    return _normalize_submeshes(raw)
-
-
 def _index_attachments_under_bundles(bundles_dir: Path) -> tuple[dict[tuple[str, int], Path], dict[int, Path], dict[str, Path]]:
     """Lazily build and cache an attachment folder index (Sight/Magazine/Barrel/Grip/Tactical) under a Bundles dir."""
     resolved = bundles_dir.resolve()

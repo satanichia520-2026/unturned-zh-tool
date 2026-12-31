@@ -1,21 +1,24 @@
-"""Zero-dependency OOXML (.xlsx) export and round-trip import for Unturned localization."""
+"""Zero-dependency OOXML (.xlsx) Transfer Package codec adapter for Unturned localization."""
 
 from __future__ import annotations
 
-import os
 import re
-import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from . import atomic_write_with_temp_path
 from .comparison import FileDifference
-from .dat import read_dat
-from .export import required_tokens, save_schinese
-from .icons import item_id_for_localization
-from .key_comparison import KeyChange, compare_keys
+from .transfer import (
+    ExcelImportPlan,
+    FileImportPlan,
+    TransferUpdate,
+    apply_transfer_plan,
+    build_transfer_plan,
+    extract_transfer_groups,
+)
 from .workshop import WorkshopEntry
 
 
@@ -77,7 +80,6 @@ def write_xlsx(path: Path, headers: list[str], rows: list[list[str]], *, sheet_n
     path = Path(path)
     if path.suffix.lower() != ".xlsx":
         path = path.with_suffix(".xlsx")
-    path.parent.mkdir(parents=True, exist_ok=True)
 
     col_count = max(1, len(headers))
     widths = [max(10, min(60, len(h) * 2 + 4)) for h in headers]
@@ -190,21 +192,16 @@ def write_xlsx(path: Path, headers: list[str], rows: list[list[str]], *, sheet_n
         '</Types>'
     )
 
-    temporary: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile("wb", dir=path.parent, suffix=".tmp", delete=False) as tmp:
-            temporary = tmp.name
-        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    def _write_zip(tmp_path: Path) -> None:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", content_types)
             zf.writestr("_rels/.rels", root_rels)
             zf.writestr("xl/workbook.xml", workbook_xml)
             zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
             zf.writestr("xl/styles.xml", styles_xml)
             zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
-        os.replace(temporary, path)
-    finally:
-        if temporary and os.path.exists(temporary):
-            os.unlink(temporary)
+
+    atomic_write_with_temp_path(path, _write_zip, backup=False, overwrite=True)
 
 
 def _strip_ns(tag: str) -> str:
@@ -323,112 +320,41 @@ def export_entries_to_xlsx(
     row_filter: str = "all",
     review_differences: dict[Path, FileDifference] | None = None,
 ) -> ExcelExportSummary:
-    """Export selected WorkshopEntry items into one .xlsx workbook with selectable columns & rows."""
+    """Export selected WorkshopEntry items into one .xlsx workbook via Localization Transfer."""
     label_map = {code: label for code, label, _required in EXCEL_COLUMNS}
     chosen = [code for code in columns if code in label_map]
     if not chosen:
         raise ValueError("请至少选择一个要导出的列。")
     headers = [label_map[code] for code in chosen]
 
+    groups, skipped = extract_transfer_groups(
+        entries,
+        row_filter=row_filter,
+        review_differences=review_differences,
+        include_item_id="item_id" in chosen,
+    )
+
     rows: list[list[str]] = []
-    exported_files = 0
-    skipped: list[str] = []
-    review_map = review_differences or {}
-
-    for item in entries:
-        try:
-            english = read_dat(item.source)
-            if english.duplicate_keys:
-                raise ValueError(f"英文含重复键：{', '.join(english.duplicate_keys)}")
-            zh_path = item.source.with_name("Schinese.dat")
-            chinese = read_dat(zh_path) if zh_path.is_file() else None
-            if chinese and chinese.duplicate_keys:
-                raise ValueError(f"中文含重复键：{', '.join(chinese.duplicate_keys)}")
-        except (OSError, ValueError) as exc:
-            skipped.append(f"{item.relative_path}: {exc}")
-            continue
-
-        zh_by_key = chinese.by_key() if chinese else {}
-        key_diffs: dict[str, object] = {}
-        diff = review_map.get(item.source)
-        if diff is not None:
-            try:
-                key_diffs = {k.key.casefold(): k for k in compare_keys(diff.old_path, diff.new_path)}
-            except (OSError, ValueError):
-                key_diffs = {}
-
-        item_id = item_id_for_localization(item.source) if "item_id" in chosen else None
-        folder_str = str(item.relative_path.parent)
-        rel_str = item.relative_path.as_posix()
-
-        file_added_row = False
-        for entry in english.entries:
-            if not entry.value.strip():
-                continue
-            folded = entry.key.casefold()
-            zh_entry = zh_by_key.get(folded)
-            zh_val = zh_entry.value if zh_entry else ""
-            is_translated = bool(zh_val.strip() and zh_val.strip() != entry.value.strip())
-            kdiff = key_diffs.get(folded)
-
-            if row_filter == "untranslated" and is_translated:
-                continue
-            if row_filter == "translated" and not is_translated:
-                continue
-            if row_filter == "changed_or_added":
-                if kdiff is None or kdiff.change not in {KeyChange.CHANGED, KeyChange.ADDED}:
-                    continue
-
-            if kdiff is not None and kdiff.change in {KeyChange.CHANGED, KeyChange.ADDED}:
-                entry_status = str(kdiff.change)
-            elif is_translated:
-                entry_status = "已翻译"
-            elif zh_val.strip():
-                entry_status = "未翻译（英文占位）"
-            else:
-                entry_status = "未翻译"
-
+    for group in groups:
+        for row in group.rows:
             record = {
-                "relative_path": rel_str,
-                "key": entry.key,
-                "folder": folder_str,
-                "item_id": str(item_id) if item_id is not None else "",
-                "english": entry.value,
-                "chinese": zh_val if is_translated else "",
-                "entry_status": entry_status,
-                "old_english": (kdiff.old_english or "") if kdiff is not None else "",
-                "old_chinese": (kdiff.old_chinese or "") if kdiff is not None else "",
+                "relative_path": row.relative_path,
+                "key": row.key,
+                "folder": row.folder,
+                "item_id": row.item_id,
+                "english": row.english,
+                "chinese": row.chinese,
+                "entry_status": row.entry_status,
+                "old_english": row.old_english,
+                "old_chinese": row.old_chinese,
             }
             rows.append([record[code] for code in chosen])
-            file_added_row = True
-
-        if file_added_row:
-            exported_files += 1
 
     if not rows:
         raise ValueError("当前筛选条件下没有可导出的条目。")
 
     write_xlsx(output_path, headers, rows)
-    return ExcelExportSummary(Path(output_path), exported_files, len(rows), tuple(skipped))
-
-
-@dataclass(frozen=True, slots=True)
-class FileImportPlan:
-    source: Path
-    relative_path: Path
-    existing_target: bool
-    merged_translations: dict[str, str]
-    updated_key_count: int
-    total_translated_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class ExcelImportPlan:
-    xlsx_path: Path
-    file_plans: tuple[FileImportPlan, ...]
-    skipped_blank_rows: int
-    unchanged_rows: int
-    errors: tuple[str, ...]
+    return ExcelExportSummary(Path(output_path), len(groups), len(rows), tuple(skipped))
 
 
 def plan_xlsx_import(
@@ -437,11 +363,7 @@ def plan_xlsx_import(
     *,
     overwrite_existing_values: bool = True,
 ) -> ExcelImportPlan:
-    """Validate an Excel file and compute per-file Schinese.dat write plans without touching disk."""
-    root = Path(root).resolve()
-    if not root.is_dir():
-        raise ValueError(f"父文件夹不存在：{root}")
-
+    """Parse an Excel workbook into TransferUpdates and delegate planning to core.transfer."""
     headers, rows = read_xlsx(xlsx_path)
     col_map: dict[str, int] = {}
     for idx, header in enumerate(headers):
@@ -454,128 +376,33 @@ def plan_xlsx_import(
         if req_code not in col_map:
             raise ValueError(f"Excel 缺少必需列“{req_label}”，无法导回。")
 
-    grouped: dict[Path, list[tuple[int, str, str]]] = {}
-    errors: list[str] = []
-    skipped_blank = 0
-
-    for row_no, row in enumerate(rows, start=2):
-        rel_raw = row[col_map["relative_path"]].strip()
-        key_raw = row[col_map["key"]].strip()
-        zh_raw = row[col_map["chinese"]].replace("\r", " ").replace("\n", " ").strip()
-        if not zh_raw:
-            skipped_blank += 1
-            continue
-        if not rel_raw or not key_raw:
-            errors.append(f"第 {row_no} 行：缺少相对路径或键名。")
-            continue
-        rel_path = Path(rel_raw.replace("\\", "/"))
-        if rel_path.is_absolute():
-            errors.append(f"第 {row_no} 行：不允许绝对路径（{rel_raw}）。")
-            continue
-        try:
-            target_en = (root / rel_path).resolve()
-            target_en.relative_to(root)
-        except ValueError:
-            errors.append(f"第 {row_no} 行：路径越界（{rel_raw}）。")
-            continue
-        if target_en.name.lower() != "english.dat" or not target_en.is_file():
-            errors.append(f"第 {row_no} 行：找不到对应 English.dat（{rel_raw}）。")
-            continue
-        grouped.setdefault(target_en, []).append((row_no, key_raw, zh_raw))
-
-    file_plans: list[FileImportPlan] = []
-    unchanged_rows = 0
-
-    for source, updates in sorted(grouped.items(), key=lambda item: str(item[0]).lower()):
-        rel = source.relative_to(root)
-        try:
-            english = read_dat(source)
-            if english.duplicate_keys:
-                raise ValueError(f"英文文件含重复键：{', '.join(english.duplicate_keys)}")
-            zh_path = source.with_name("Schinese.dat")
-            existing_zh = read_dat(zh_path) if zh_path.is_file() else None
-            if existing_zh and existing_zh.duplicate_keys:
-                raise ValueError(f"现有中文文件含重复键：{', '.join(existing_zh.duplicate_keys)}")
-        except (OSError, ValueError) as exc:
-            errors.append(f"{rel}: {exc}")
-            continue
-
-        en_map = english.by_key()
-        merged: dict[str, str] = {}
-        existing_map = existing_zh.by_key() if existing_zh else {}
-        for entry in english.entries:
-            folded = entry.key.casefold()
-            existing_entry = existing_map.get(folded)
-            if existing_entry and existing_entry.value.strip():
-                merged[folded] = existing_entry.value
-            else:
-                merged[folded] = ""
-
-        updated_keys = 0
-        for row_no, key_raw, zh_val in updates:
-            folded = key_raw.casefold()
-            en_entry = en_map.get(folded)
-            if en_entry is None:
-                errors.append(f"第 {row_no} 行（{rel}）：键 {key_raw} 不存在于 English.dat。")
-                continue
-            exp_tokens = required_tokens(en_entry.value)
-            act_tokens = required_tokens(zh_val)
-            if exp_tokens != act_tokens:
-                exp_txt = "、".join(exp_tokens) if exp_tokens else "无"
-                act_txt = "、".join(act_tokens) if act_tokens else "无"
-                errors.append(
-                    f"第 {row_no} 行（{rel} / {key_raw}）：占位符或格式标记不一致（原文：{exp_txt}；译文：{act_txt}）。"
-                )
-                continue
-            current_val = merged.get(folded, "")
-            has_real_existing = bool(current_val.strip() and current_val.strip() != en_entry.value.strip())
-            if has_real_existing and not overwrite_existing_values:
-                unchanged_rows += 1
-                continue
-            if current_val == zh_val:
-                unchanged_rows += 1
-                continue
-            merged[folded] = zh_val
-            updated_keys += 1
-
-        if updated_keys > 0:
-            translated_count = sum(
-                1 for e in english.entries if e.value.strip() and merged.get(e.key.casefold(), "").strip()
-            )
-            file_plans.append(
-                FileImportPlan(
-                    source=source,
-                    relative_path=rel,
-                    existing_target=zh_path.is_file(),
-                    merged_translations=merged,
-                    updated_key_count=updated_keys,
-                    total_translated_count=translated_count,
-                )
-            )
-
-    return ExcelImportPlan(
-        xlsx_path=Path(xlsx_path),
-        file_plans=tuple(file_plans),
-        skipped_blank_rows=skipped_blank,
-        unchanged_rows=unchanged_rows,
-        errors=tuple(errors),
+    updates = [
+        TransferUpdate(
+            location_label=f"第 {row_no} 行",
+            relative_path_raw=row[col_map["relative_path"]],
+            key_raw=row[col_map["key"]],
+            zh_raw=row[col_map["chinese"]],
+        )
+        for row_no, row in enumerate(rows, start=2)
+    ]
+    return build_transfer_plan(
+        root,
+        Path(xlsx_path),
+        updates,
+        overwrite_existing_values=overwrite_existing_values,
     )
 
 
-def apply_xlsx_import(plan: ExcelImportPlan) -> tuple[int, list[tuple[Path, str]]]:
-    """Execute a validated ExcelImportPlan, writing Schinese.dat with backup on overwrite."""
-    written = 0
-    failed: list[tuple[Path, str]] = []
-    for item in plan.file_plans:
-        try:
-            save_schinese(
-                item.source,
-                item.merged_translations,
-                allow_partial=True,
-                overwrite=True,
-                keep_extra_keys=True,
-            )
-            written += 1
-        except (OSError, ValueError) as exc:
-            failed.append((item.relative_path, str(exc)))
-    return written, failed
+apply_xlsx_import = apply_transfer_plan
+
+__all__ = [
+    "EXCEL_COLUMNS",
+    "ExcelExportSummary",
+    "ExcelImportPlan",
+    "FileImportPlan",
+    "apply_xlsx_import",
+    "export_entries_to_xlsx",
+    "plan_xlsx_import",
+    "read_xlsx",
+    "write_xlsx",
+]

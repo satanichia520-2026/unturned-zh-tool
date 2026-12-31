@@ -69,6 +69,8 @@ class _OpenGLCanvas(QOpenGLWidget):  # type: ignore[misc]
         super().__init__(parent)
         self.setMinimumHeight(180)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("3D 模型预览画布")
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self._yaw = 38.0
         self._pitch = 22.0
@@ -345,6 +347,47 @@ class _OpenGLCanvas(QOpenGLWidget):  # type: ignore[misc]
         self.update()
         event.accept()
 
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if key == Qt.Key.Key_Left:
+            if shift:
+                self._pan_x -= self._distance * 0.06
+            else:
+                self._yaw = (self._yaw - 10.0) % 360.0
+        elif key == Qt.Key.Key_Right:
+            if shift:
+                self._pan_x += self._distance * 0.06
+            else:
+                self._yaw = (self._yaw + 10.0) % 360.0
+        elif key == Qt.Key.Key_Up:
+            if shift:
+                self._pan_y += self._distance * 0.06
+            else:
+                self._pitch = max(-89.0, min(89.0, self._pitch - 8.0))
+        elif key == Qt.Key.Key_Down:
+            if shift:
+                self._pan_y -= self._distance * 0.06
+            else:
+                self._pitch = max(-89.0, min(89.0, self._pitch + 8.0))
+        elif key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self._distance = max(0.65, self._distance * 0.88)
+        elif key == Qt.Key.Key_Minus:
+            self._distance = min(12.0, self._distance * 1.14)
+        elif key in (Qt.Key.Key_R, Qt.Key.Key_0):
+            self.reset_camera()
+            event.accept()
+            return
+        elif key == Qt.Key.Key_Space:
+            self.set_auto_rotate(not self._auto_rotate)
+            event.accept()
+            return
+        else:
+            super().keyPressEvent(event)
+            return
+        self.update()
+        event.accept()
+
     def closeEvent(self, event) -> None:
         self._spin_timer.stop()
         self._release_textures()
@@ -378,7 +421,7 @@ class Model3DPreviewPanel(QWidget):
         if self.canvas is not None:
             self.stack.addWidget(self.canvas)  # index 2
 
-        self.info_label = QLabel("拖拽左键旋转｜右键平移｜滚轮缩放")
+        self.info_label = QLabel("左键旋转｜右键平移｜滚轮缩放｜方向键/+-/R 键控")
         self.info_label.setObjectName("mutedHint")
         self.info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.info_label.setWordWrap(True)
@@ -459,7 +502,8 @@ class Model3DPreviewPanel(QWidget):
                     else ""
                 )
                 self.info_label.setText(
-                    f"{data.asset_label} · {data.total_triangles} 面 ({tex_tag}{att_tag})\n左键旋转 · 右键平移 · 滚轮缩放"
+                    f"{data.asset_label} · {data.total_triangles} 面 ({tex_tag}{att_tag})\n"
+                    f"左键旋转 · 右键平移 · 滚轮缩放 · 方向键/R 重置"
                 )
                 self._set_controls_visible(True)
             else:
@@ -488,3 +532,38 @@ class Model3DPreviewPanel(QWidget):
                     Qt.TransformationMode.FastTransformation,
                 )
             )
+
+
+class ImagePreview(QLabel):
+    """Aspect-preserving 2D asset icon preview shared across ManualPage and AssetDetailSheet."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("无图片", parent)
+        self._source_pixmap = QPixmap()
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumHeight(140)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+
+    def set_source_pixmap(self, pixmap: QPixmap) -> None:
+        self._source_pixmap = pixmap
+        self._fit_pixmap()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit_pixmap()
+
+    def _fit_pixmap(self) -> None:
+        if self._source_pixmap.isNull():
+            self.setPixmap(QPixmap())
+            self.setText("无图片")
+        else:
+            self.setText("")
+            target = self.size()
+            if target.width() > 8 and target.height() > 8:
+                self.setPixmap(
+                    self._source_pixmap.scaled(
+                        target,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )

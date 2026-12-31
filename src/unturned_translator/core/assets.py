@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 import html
 import os
@@ -12,10 +11,8 @@ from pathlib import Path
 import re
 from typing import Any, Callable
 
-from . import OperationCancelled
+from . import _SKIP_DIRS, OperationCancelled, parallel_map_ordered
 from .dat import read_dat
-
-_SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules"}
 _IGNORE_DAT_NAMES = {
     "english.dat",
     "schinese.dat",
@@ -163,6 +160,7 @@ CATEGORY_TREE_SCHEMA: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] =
 )
 
 _ITEM_GROUPS = {"items"}
+VISUAL_GROUP_CODES = frozenset({"items", "vehicles", "objects", "nature"})
 
 
 _CATEGORY_TAG_LABELS: dict[str, tuple[str, bool, bool]] = {
@@ -240,6 +238,11 @@ class AssetRecord:
     @property
     def is_item(self) -> bool:
         return self.group_code in _ITEM_GROUPS
+
+    @property
+    def is_visual(self) -> bool:
+        """True when this asset belongs to a 3D-renderable visual group (items, vehicles, objects, nature)."""
+        return self.group_code in VISUAL_GROUP_CODES
 
     @property
     def rarity_color(self) -> str:
@@ -1168,7 +1171,7 @@ class AssetCatalog:
         return result
 
 
-def _friendly_root_label(root: Path) -> str:
+def friendly_root_label(root: Path) -> str:
     """Derive a concise human-readable mod/map label for a scanned directory."""
     name = root.name
     if name.lower() == "bundles" and root.parent != root:
@@ -1211,7 +1214,7 @@ def scan_asset_catalog(
     seen_files: set[str] = set()
     total_mod_files = 0
     for idx, root in enumerate(primary_roots):
-        label = _friendly_root_label(root)
+        label = friendly_root_label(root)
         files = _find_asset_dat_files(root, cancel_check=cancel_check)
         deduped: list[tuple[Path, Path | None, Path | None]] = []
         for item in files:
@@ -1240,7 +1243,6 @@ def scan_asset_catalog(
                         vanilla_files.append(item)
 
     total = total_mod_files + len(vanilla_files)
-    records: list[AssetRecord] = []
 
     # Build flat parse work list so small-file I/O can run concurrently across worker threads
     work_items: list[tuple[Path, Path | None, Path | None, Path, str, str, str]] = []
@@ -1253,69 +1255,32 @@ def scan_asset_catalog(
         for dp, en_p, zh_p in vanilla_files:
             work_items.append((dp, en_p, zh_p, vanilla_base, "vanilla", "原版", "vanilla"))
 
-    if total < 64:
-        done = 0
-        for dp, en_p, zh_p, base_r, origin, label, kp in work_items:
-            done += 1
-            if cancel_check is not None and (done & 31) == 0 and cancel_check():
-                raise OperationCancelled("已取消资产扫描")
-            rec = _parse_asset_file(
-                dp,
-                base_r,
-                origin,
-                source_label=label,
-                key_prefix=kp,
-                en_path_hint=en_p,
-                zh_path_hint=zh_p,
-            )
-            if rec is not None:
-                records.append(rec)
-            if progress_cb is not None and (done == total or done % 40 == 0):
-                progress_cb(done, total, f"正在解析资产数据：{done} / {total}")
-    else:
-        workers = min(8, max(2, os.cpu_count() or 4))
-        chunk_size = 40
-        chunks = [work_items[i : i + chunk_size] for i in range(0, total, chunk_size)]
-        ordered_chunks: list[list[AssetRecord] | None] = [None] * len(chunks)
+    def _parse_work_item(
+        item: tuple[Path, Path | None, Path | None, Path, str, str, str],
+    ) -> AssetRecord | None:
+        dp, en_p, zh_p, base_r, origin, label, kp = item
+        return _parse_asset_file(
+            dp,
+            base_r,
+            origin,
+            source_label=label,
+            key_prefix=kp,
+            en_path_hint=en_p,
+            zh_path_hint=zh_p,
+        )
 
-        def _parse_chunk(
-            cidx: int,
-            chunk: list[tuple[Path, Path | None, Path | None, Path, str, str, str]],
-        ) -> tuple[int, list[AssetRecord], int]:
-            out: list[AssetRecord] = []
-            for i, (dp, en_p, zh_p, base_r, origin, label, kp) in enumerate(chunk):
-                if cancel_check is not None and (i & 7) == 0 and cancel_check():
-                    raise OperationCancelled("已取消资产扫描")
-                rec = _parse_asset_file(
-                    dp,
-                    base_r,
-                    origin,
-                    source_label=label,
-                    key_prefix=kp,
-                    en_path_hint=en_p,
-                    zh_path_hint=zh_p,
-                )
-                if rec is not None:
-                    out.append(rec)
-            return cidx, out, len(chunk)
-
-        done = 0
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_parse_chunk, idx, ch) for idx, ch in enumerate(chunks)]
-            for fut in as_completed(futures):
-                if cancel_check is not None and cancel_check():
-                    for pending in futures:
-                        pending.cancel()
-                    raise OperationCancelled("已取消资产扫描")
-                cidx, parsed_recs, chunk_n = fut.result()
-                ordered_chunks[cidx] = parsed_recs
-                done += chunk_n
-                if progress_cb is not None:
-                    progress_cb(done, total, f"正在解析资产数据：{done} / {total}")
-
-        for part in ordered_chunks:
-            if part:
-                records.extend(part)
+    parsed_maybe = parallel_map_ordered(
+        work_items,
+        _parse_work_item,
+        threshold=64,
+        chunk_size=40,
+        progress_cb=progress_cb,
+        progress_message=lambda done, tot: f"正在解析资产数据：{done} / {tot}",
+        cancel_check=cancel_check,
+        cancel_message="已取消资产扫描",
+        sequential_progress_step=40,
+    )
+    records: list[AssetRecord] = [rec for rec in parsed_maybe if rec is not None]
 
     if progress_cb is not None:
         progress_cb(total, total, "正在构建合成配方树与关联索引…")
@@ -1467,8 +1432,55 @@ _COLOR_CLOSE_RE = re.compile(r"&lt;/color&gt;", re.IGNORECASE)
 _BR_ESCAPED_RE = re.compile(r"&lt;br\s*/?&gt;", re.IGNORECASE)
 
 
-def unturned_richtext_to_html(text: str) -> str:
-    """Safely convert Unturned <color=...> and <br> tags to QLabel-compatible HTML."""
+def _hex_to_rgb(color_hex: str) -> tuple[int, int, int] | None:
+    raw = color_hex.strip().lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    elif len(raw) == 8:
+        raw = raw[:6]
+    if len(raw) != 6:
+        return None
+    try:
+        return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
+    except ValueError:
+        return None
+
+
+def _rel_luminance(r: int, g: int, b: int) -> float:
+    def _lin(c: int) -> float:
+        s = c / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def _contrast_ratio(l1: float, l2: float) -> float:
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def ensure_readable_hex_color(color_hex: str, *, dark_mode: bool, min_ratio: float = 4.6) -> str:
+    """Adjust a game rich-text hex color toward white/black until readable on the active card background."""
+    rgb = _hex_to_rgb(color_hex)
+    if rgb is None:
+        return "#60a5fa" if dark_mode else "#1d4ed8"
+    bg_lum = _rel_luminance(43, 43, 48) if dark_mode else _rel_luminance(255, 255, 255)
+    r, g, b = rgb
+    if _contrast_ratio(_rel_luminance(r, g, b), bg_lum) >= min_ratio:
+        return f"#{r:02x}{g:02x}{b:02x}"
+    target = 248 if dark_mode else 18
+    for step in range(1, 21):
+        t = step / 20.0
+        nr = int(round(r + (target - r) * t))
+        ng = int(round(g + (target - g) * t))
+        nb = int(round(b + (target - b) * t))
+        if _contrast_ratio(_rel_luminance(nr, ng, nb), bg_lum) >= min_ratio:
+            return f"#{nr:02x}{ng:02x}{nb:02x}"
+    return "#f3f4f6" if dark_mode else "#0f172a"
+
+
+def unturned_richtext_to_html(text: str, *, dark_mode: bool = False) -> str:
+    """Safely convert Unturned <color=...> and <br> tags to QLabel-compatible HTML with theme-safe contrast."""
     if not text:
         return ""
     escaped = html.escape(text)
@@ -1476,8 +1488,9 @@ def unturned_richtext_to_html(text: str) -> str:
 
     def _repl_color(match: re.Match[str]) -> str:
         raw = match.group(1).strip()
-        color = raw if raw.startswith("#") and len(raw) in (4, 7, 9) else _NAMED_COLORS.get(raw.lower(), "#3b82f6")
-        return f'<span style="color:{color}; font-weight:600;">'
+        base = raw if raw.startswith("#") and len(raw) in (4, 7, 9) else _NAMED_COLORS.get(raw.lower(), "#3b82f6")
+        safe = ensure_readable_hex_color(base, dark_mode=dark_mode, min_ratio=4.6)
+        return f'<span style="color:{safe}; font-weight:600;">'
 
     escaped = _COLOR_OPEN_RE.sub(_repl_color, escaped)
     escaped = _COLOR_CLOSE_RE.sub("</span>", escaped)

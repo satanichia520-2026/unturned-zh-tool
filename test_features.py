@@ -4,13 +4,25 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from unturned_translator.core import OperationCancelled
+from unturned_translator.core import OperationCancelled, parallel_map_ordered
 from unturned_translator.core.assets import (
     scan_asset_catalog,
     structured_attributes,
     unturned_richtext_to_html,
 )
-from unturned_translator.core.comparison import compare_files, compare_folders
+from unturned_translator.core.comparison import (
+    Change,
+    KeyChange,
+    RecommendedAction,
+    compare_and_inspect_files,
+    compare_and_inspect_folders,
+    compare_files,
+    compare_folders,
+    compare_keys,
+    copy_old_translation,
+    direct_copy_candidates,
+    inspect_differences,
+)
 from unturned_translator.core.dat import read_dat
 from unturned_translator.core.excel import (
     apply_xlsx_import,
@@ -28,23 +40,15 @@ from unturned_translator.core.json_io import (
 )
 from unturned_translator.core.map_locations import (
     LocationCategory,
-    MapNodeFileInfo,
     export_map_locations_to_json,
     export_map_locations_to_xlsx,
-    find_map_node_files,
     load_map_locations,
     read_map_locations_from_json,
     read_map_locations_from_xlsx,
     save_map_locations,
 )
-from unturned_translator.core.migration import (
-    RecommendedAction,
-    copy_old_translation,
-    direct_copy_candidates,
-    inspect_differences,
-)
 from unturned_translator.core.steam import (
-    detect_icons_path,
+    default_icons_save_dir,
     detect_unturned_paths,
     parse_library_folders_vdf,
     validate_game_path,
@@ -554,7 +558,6 @@ class CoreFeatureTests(unittest.TestCase):
                 map_dir, col.items, out_dir, mode="folder", wrap_with_root_name=True
             )
             self.assertEqual(exp_res.exported_count, 2)
-            self.assertEqual(exp_res.map_node_count, 0)
             self.assertTrue((out_dir / "TestMap" / "Schinese.dat").is_file())
             self.assertTrue((out_dir / "TestMap" / "Bundles" / "ItemA" / "Schinese.dat").is_file())
             self.assertFalse((out_dir / "TestMap" / "Level.hierarchy").exists())
@@ -607,7 +610,7 @@ class CoreFeatureTests(unittest.TestCase):
 
             # Default Icons directory resolves to sibling app_dir/Icons
             app_dir = root / "AppDir"
-            found_icons = detect_icons_path(detected.game_path, app_dir=app_dir)
+            found_icons = default_icons_save_dir(app_dir=app_dir)
             self.assertEqual(found_icons, app_dir / "Icons")
             found_icons.mkdir(parents=True)
             (found_icons / "0123456789abcdef0123456789abcdef.png").write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -714,14 +717,16 @@ class CoreFeatureTests(unittest.TestCase):
             cyc_tree = cat.build_crafting_tree(cat.resolve_item(6001).key, max_depth=6)
             self.assertTrue(any(ch.is_cycle for node in cyc_tree.children for ch in node.children))
 
-            # Structured attributes & rich-text HTML conversion
+            # Structured attributes & contrast-safe rich-text HTML conversion (Light & Dark)
             groups = dict(structured_attributes(railgun))
             self.assertIn("战斗与伤害", groups)
             self.assertIn("开火模式", groups)
-            html_desc = unturned_richtext_to_html("<color=epic>高初速</color><br><script>")
-            self.assertIn("#a855f7", html_desc)
+            html_desc = unturned_richtext_to_html("<color=epic>高初速</color><br><script>", dark_mode=False)
+            self.assertIn('style="color:#', html_desc)
             self.assertIn("<br>", html_desc)
             self.assertIn("&lt;script&gt;", html_desc)
+            dark_crimson = unturned_richtext_to_html("<color=#800000>-0.05 移速</color>", dark_mode=True)
+            self.assertNotIn("#800000", dark_crimson)  # automatically lightened for Dark Mode readability
 
     def test_icon_guid_flat_storage_and_collision_safe_lookup(self):
         from unturned_translator.core.icons import (
@@ -1225,6 +1230,405 @@ class CoreFeatureTests(unittest.TestCase):
             out = export_diagnostic_log(root / "diag_out", report)
             self.assertEqual(out.suffix, ".log")
             self.assertEqual(out.read_text(encoding="utf-8"), report)
+
+    def test_transfer_changed_or_added_json_and_unified_strict_newline_policy(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old_dir = root / "old"
+            new_dir = root / "new"
+            (old_dir / "ItemA").mkdir(parents=True)
+            (new_dir / "ItemA").mkdir(parents=True)
+            (old_dir / "ItemA" / "English.dat").write_text("Name Rifle\nDescription Old desc.\n", encoding="utf-8")
+            (old_dir / "ItemA" / "Schinese.dat").write_text("Name 步枪\nDescription 旧描述。\n", encoding="utf-8")
+            (new_dir / "ItemA" / "English.dat").write_text(
+                "Name Rifle\nDescription New desc.\nExtra Added line.\n",
+                encoding="utf-8",
+            )
+
+            diffs = compare_folders(old_dir, new_dir)
+            diff_map = {d.new_path: d for d in diffs if d.new_path is not None}
+            entries = scan_workshop_entries(new_dir)
+
+            # Both JSON and Excel must export changed_or_added without KeyChange.MODIFIED crash
+            jres = export_entries_to_json(
+                entries,
+                root / "delta.json",
+                row_filter="changed_or_added",
+                differences=diff_map,
+            )
+            payload = json.loads(jres.primary_path.read_text(encoding="utf-8"))
+            keys_json = set(payload["files"][0]["entries"].keys())
+            self.assertEqual(keys_json, {"Description", "Extra"})
+
+            xsum = export_entries_to_xlsx(
+                entries,
+                root / "delta.xlsx",
+                columns=["relative_path", "key", "english", "chinese", "entry_status"],
+                row_filter="changed_or_added",
+                review_differences=diff_map,
+            )
+            self.assertEqual(xsum.row_count, 2)
+
+            # Strict unified single-line policy: real newlines rejected in BOTH Excel and JSON
+            bad_xlsx = root / "bad_nl.xlsx"
+            write_xlsx(bad_xlsx, ["相对路径", "键名", "中文译文"], [["ItemA/English.dat", "Description", "第一行\n第二行"]])
+            xplan = plan_xlsx_import(new_dir, bad_xlsx)
+            self.assertEqual(len(xplan.file_plans), 0)
+            self.assertTrue(any("<br>" in err for err in xplan.errors))
+
+            payload["files"][0]["entries"]["Description"]["zh"] = "第一行\n第二行"
+            bad_json = root / "bad_nl.json"
+            bad_json.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            jplan = plan_json_import(new_dir, bad_json)
+            self.assertEqual(len(jplan.file_plans), 0)
+            self.assertTrue(any("<br>" in err for err in jplan.errors))
+
+    def test_asset_record_is_visual_includes_nature_and_streamer_headless_adapter(self):
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QApplication
+        from unturned_translator.asset_media import AssetMediaStreamer, IconLibrary
+        from unturned_translator.core.assets import scan_asset_catalog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            mod = root / "TestMod"
+            icons_dir = root / "Icons"
+            icons_dir.mkdir()
+
+            def _mk(rel: str, dat_name: str, dat_txt: str, en_txt: str) -> None:
+                d = mod / rel
+                d.mkdir(parents=True, exist_ok=True)
+                (d / dat_name).write_text(dat_txt, encoding="utf-8")
+                (d / "English.dat").write_text(en_txt, encoding="utf-8")
+
+            _mk("Bundles/Items/Guns/Rifle", "Rifle.dat", "GUID 11111111111111111111111111111111\nType Gun\nID 101\n", "Name Rifle\n")
+            _mk("Bundles/Resources/Palm", "Palm.dat", "GUID 22222222222222222222222222222222\nType Resource\nID 102\n", "Name Palm Tree\n")
+            _mk("Bundles/Animals/Deer", "Deer.dat", "GUID 33333333333333333333333333333333\nType Animal\nID 103\n", "Name Deer\n")
+            _mk("Bundles/NPCs/Talk", "Talk.dat", "GUID 44444444444444444444444444444444\nType Dialogue\nID 104\n", "Message_0 Hi\n")
+
+            cat = scan_asset_catalog([mod])
+            by_id = {r.asset_id: r for r in cat.records}
+            self.assertTrue(by_id[101].is_visual)
+            self.assertTrue(by_id[102].is_visual)  # nature/resource must be visual!
+            self.assertTrue(by_id[103].is_visual)  # nature/animal must be visual!
+            self.assertFalse(by_id[104].is_visual)  # dialogue is not 3D-renderable
+
+            class _StubBackend:
+                def __init__(self) -> None:
+                    self.saved_paths: list[Path] = []
+
+                def is_available(self) -> bool:
+                    return True
+
+                def render_prepared_batch(self, prepared_list):
+                    imgs = []
+                    for _ in prepared_list:
+                        im = QImage(16, 16, QImage.Format.Format_RGBA8888)
+                        im.fill(0xFF00AAFF)
+                        imgs.append(im)
+                    return imgs
+
+                def render_prepared_and_queue_save(self, prepared, dest_path, *, on_saved=None):
+                    return self.render_prepared_batch([prepared])[0]
+
+                def queue_save(self, img, dest_path, *, on_saved=None):
+                    self.saved_paths.append(dest_path)
+
+                def flush_saves(self, timeout=3.0):
+                    pass
+
+            backend = _StubBackend()
+            lib = IconLibrary(icons_dir)
+            rec_icons: dict[str, Path] = {}
+            rendered_keys: list[str] = []
+            done_flag = [False]
+
+            streamer = AssetMediaStreamer(
+                renderer=backend,
+                extract_fn=lambda *a, **kw: object(),
+                prepare_fn=lambda data: object(),
+                tick_ms=10,
+                batch_size=4,
+            )
+            streamer.icon_rendered.connect(lambda k, p, _im: rendered_keys.append(k))
+            streamer.stream_finished.connect(lambda _saved, _cancelled: done_flag.__setitem__(0, True))
+
+            queued = streamer.start(
+                cat,
+                list(cat.records),
+                lib,
+                rec_icons,
+                visible_keys=[by_id[102].key],
+            )
+            self.assertEqual(queued, 3)  # Gun + Resource + Animal (Dialogue excluded)
+
+            import time
+            deadline = time.monotonic() + 5.0
+            while not done_flag[0] and time.monotonic() < deadline:
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
+
+            self.assertTrue(done_flag[0])
+            self.assertEqual(len(rendered_keys), 3)
+            self.assertEqual(rendered_keys[0], by_id[102].key)  # visible Palm Tree prioritized first!
+            self.assertEqual(len(backend.saved_paths), 3)
+            streamer.stop(wait=True)
+
+    def test_app_preferences_centralized_keys_legacy_migration_and_signals(self):
+        from PySide6.QtCore import QSettings
+        from unturned_translator.preferences import AppPreferences
+        from unturned_translator.ui_style import ThemeConfig
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ini = root / "prefs.ini"
+            qs = QSettings(str(ini), QSettings.Format.IniFormat)
+            legacy_icons = root / "LegacyIcons"
+            legacy_icons.mkdir()
+            qs.setValue("manual/icons", str(legacy_icons))
+            qs.setValue("prefs/auto_scan", "false")
+            qs.sync()
+
+            prefs = AppPreferences(qs)
+            self.assertFalse(prefs.auto_scan_enabled())
+            self.assertEqual(prefs.icons_dir(), legacy_icons)
+            self.assertEqual(str(qs.value("paths/icons_dir", "")), str(legacy_icons))
+
+            events: list[str] = []
+            prefs.theme_changed.connect(lambda: events.append("theme"))
+            prefs.preview_changed.connect(lambda: events.append("preview"))
+            prefs.browser_prefs_changed.connect(lambda: events.append("browser"))
+            prefs.shortcuts_changed.connect(lambda: events.append("shortcuts"))
+
+            prefs.set_theme(ThemeConfig(mode="dark", accent="#0078d4", font_size=12))
+            self.assertEqual(prefs.theme().font_size, 12)
+            prefs.set_preview_toggles(False, True)
+            self.assertFalse(prefs.preview_3d_enabled())
+            self.assertTrue(prefs.preview_icons_enabled())
+            prefs.set_browser_card_size("large")
+            self.assertEqual(prefs.browser_card_size(), "large")
+            prefs.set_shortcut("global.save", "Ctrl+Alt+S")
+            self.assertEqual(prefs.shortcuts()["global.save"], "Ctrl+Alt+S")
+            prefs.reset_shortcuts()
+            self.assertEqual(prefs.shortcuts()["global.save"], "Ctrl+S")
+            self.assertEqual(events, ["theme", "preview", "browser", "shortcuts", "shortcuts"])
+
+    def test_single_pass_compare_and_inspect_and_parallel_map_ordered(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old, new = root / "old", root / "new"
+            (old / "Same").mkdir(parents=True)
+            (new / "Same").mkdir(parents=True)
+            (old / "Same" / "English.dat").write_text("Name Apple\n", encoding="utf-8")
+            (old / "Same" / "Schinese.dat").write_text("Name 苹果\n", encoding="utf-8")
+            (new / "Same" / "English.dat").write_text("Name Apple\n", encoding="utf-8")
+
+            (old / "Mod").mkdir(parents=True)
+            (new / "Mod").mkdir(parents=True)
+            (old / "Mod" / "English.dat").write_text("Name Gun\nDescription V1\n", encoding="utf-8")
+            (new / "Mod" / "English.dat").write_text("Name Gun\nDescription V2\nExtra New\n", encoding="utf-8")
+
+            (new / "Added").mkdir(parents=True)
+            (new / "Added" / "English.dat").write_text("Name Fresh\n", encoding="utf-8")
+
+            (old / "Deleted").mkdir(parents=True)
+            (old / "Deleted" / "English.dat").write_text("Name Gone\n", encoding="utf-8")
+
+            (old / "BadUtf8").mkdir(parents=True)
+            (new / "BadUtf8").mkdir(parents=True)
+            (old / "BadUtf8" / "English.dat").write_bytes(b"\xff\xfeName Broken\n")
+            (new / "BadUtf8" / "English.dat").write_bytes(b"\xff\xfeName Broken\n")
+
+            inspections = compare_and_inspect_folders(old, new)
+            by_name = {i.difference.relative_path.parent.name: i for i in inspections}
+            self.assertEqual(by_name["Same"].action, RecommendedAction.DIRECT_COPY)
+            self.assertTrue(by_name["Same"].can_direct_copy)
+            self.assertEqual(by_name["Mod"].action, RecommendedAction.TRANSLATE_MODIFIED)
+            self.assertEqual((by_name["Mod"].changed_keys, by_name["Mod"].added_keys), (1, 1))
+            self.assertEqual(by_name["Added"].action, RecommendedAction.TRANSLATE_ADDED)
+            self.assertEqual(by_name["Deleted"].action, RecommendedAction.DELETED)
+            self.assertEqual(by_name["BadUtf8"].action, RecommendedAction.NEEDS_CHECK)
+            self.assertIn("UTF-8", by_name["BadUtf8"].issue or "")
+
+            # Zero-rehash direct_copy_candidates directly accepts ComparisonInspection sequence
+            cands = direct_copy_candidates(inspections)
+            self.assertEqual([c.relative_path.parent.name for c in cands], ["Same"])
+
+            # Single-file single-pass compare
+            single = compare_and_inspect_files(old / "Same" / "English.dat", new / "Same" / "English.dat")
+            self.assertEqual(single.action, RecommendedAction.DIRECT_COPY)
+
+            # Key-level diff lives in unified core.comparison
+            kdiffs = compare_keys(old / "Mod" / "English.dat", new / "Mod" / "English.dat")
+            self.assertEqual({k.key: k.change for k in kdiffs}, {
+                "Name": KeyChange.UNCHANGED,
+                "Description": KeyChange.CHANGED,
+                "Extra": KeyChange.ADDED,
+            })
+
+        # Shared parallel_map_ordered preserves order, reports progress, and respects cancellation
+        progress_seen: list[tuple[int, int]] = []
+        values = list(range(80))
+        squared = parallel_map_ordered(
+            values,
+            lambda x: x * x,
+            threshold=16,
+            chunk_size=10,
+            progress_cb=lambda d, t, _m: progress_seen.append((d, t)),
+        )
+        self.assertEqual(squared, [x * x for x in values])
+        self.assertTrue(progress_seen)
+        self.assertEqual(progress_seen[-1], (80, 80))
+
+        with self.assertRaises(OperationCancelled):
+            parallel_map_ordered(
+                values,
+                lambda x: x,
+                threshold=16,
+                chunk_size=10,
+                cancel_check=lambda: True,
+                cancel_message="测试取消",
+            )
+
+    def test_background_task_runner_per_task_traceback_and_latest_wins(self):
+        import threading
+        import time
+        from PySide6.QtWidgets import QApplication
+        from unturned_translator.async_worker import BackgroundTaskRunner
+
+        _app = QApplication.instance() or QApplication([])
+        r1 = BackgroundTaskRunner()
+        r2 = BackgroundTaskRunner()
+        err1: list[tuple[str, str]] = []
+        err2: list[tuple[str, str]] = []
+        barrier = threading.Barrier(2)
+
+        def _boom_a(_p, _c):
+            barrier.wait(timeout=3)
+            raise RuntimeError("UNIQUE_BOOM_ALPHA")
+
+        def _boom_b(_p, _c):
+            barrier.wait(timeout=3)
+            raise ValueError("UNIQUE_BOOM_BETA")
+
+        self.assertTrue(r1.start(_boom_a, on_failed=lambda m, tb: err1.append((m, tb))))
+        self.assertTrue(r2.start(_boom_b, on_failed=lambda m, tb: err2.append((m, tb))))
+        self.assertTrue(r1.wait_until_idle(5000))
+        self.assertTrue(r2.wait_until_idle(5000))
+        self.assertEqual(len(err1), 1)
+        self.assertEqual(len(err2), 1)
+        self.assertIn("UNIQUE_BOOM_ALPHA", err1[0][1])
+        self.assertNotIn("UNIQUE_BOOM_BETA", err1[0][1])
+        self.assertIn("UNIQUE_BOOM_BETA", err2[0][1])
+        self.assertNotIn("UNIQUE_BOOM_ALPHA", err2[0][1])
+
+        # Default reject mode blocks double-start; latest_wins supersedes stale run cleanly
+        r3 = BackgroundTaskRunner()
+        gate = threading.Event()
+        delivered: list[str] = []
+
+        def _slow(_p, cancel_check):
+            for _ in range(40):
+                if cancel_check():
+                    raise OperationCancelled("cancelled")
+                if gate.wait(0.01):
+                    break
+            return "stale"
+
+        self.assertTrue(r3.start(_slow, on_finished=delivered.append))
+        self.assertFalse(r3.start(lambda _p, _c: "blocked", on_finished=delivered.append, mode="reject"))
+        self.assertTrue(r3.start(lambda _p, _c: "fresh", on_finished=delivered.append, mode="latest_wins"))
+        gate.set()
+        self.assertTrue(r3.wait_until_idle(5000))
+        r3.stop_and_wait(2000)
+        self.assertEqual(delivered, ["fresh"])
+
+    def test_map_cartography_volume_projection_rotation_classification_and_insane_border(self):
+        import math
+        from unturned_translator.core.map_locations import load_map_locations, read_level_size
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            # 1. ADZ-like Insane map with offset non-square CartographyVolume
+            adz = root / "ADZ_Repro"
+            adz.mkdir()
+            (adz / "Level.dat").write_bytes(bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 4]))  # Insane (8192)
+            (adz / "Level.hierarchy").write_text(
+                '"Available_Instance_ID" "500"\n"Items"\n[\n'
+                '\t{\n\t\t"Type" "SDG.Unturned.CartographyVolume, Assembly-CSharp"\n\t\t"Instance_ID" "448"\n'
+                '\t\t"Item"\n\t\t{\n'
+                '\t\t\t"Position" { "X" "-208.4522" "Y" "-325.518" "Z" "-347.2644" }\n'
+                '\t\t\t"Rotation" { "X" "0" "Y" "0" "Z" "0" "W" "1" }\n'
+                '\t\t\t"Scale" { "X" "2334.682" "Y" "1791.001" "Z" "2675.266" }\n'
+                '\t\t\t"Shape" "Box"\n\t\t}\n\t}\n'
+                '\t{\n\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\n\t\t"Instance_ID" "1"\n'
+                '\t\t"Item"\n\t\t{\n\t\t\t"Position" { "X" "690.2" "Y" "67.3" "Z" "-1226.1" }\n'
+                '\t\t\t"LocationName" "Airfield"\n\t\t\t"IsVisibleOnMap" "true"\n\t\t}\n\t}\n'
+                '\t{\n\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\n\t\t"Instance_ID" "2"\n'
+                '\t\t"Item"\n\t\t{\n\t\t\t"Position" { "X" "-384.1" "Y" "50.0" "Z" "1217.1" }\n'
+                '\t\t\t"LocationName" "Spectator"\n\t\t\t"IsVisibleOnMap" "true"\n\t\t}\n\t}\n'
+                ']\n',
+                encoding="utf-8",
+            )
+            doc = load_map_locations(adz)
+            self.assertIsNotNone(doc.cartography_volume)
+            self.assertEqual(doc.map_size.border, 128)
+
+            by_name = {n.name: n for n in doc.nodes}
+            # Airfield sits near bottom-right of CartographyVolume (~0.885, ~0.828), NOT cramped near center!
+            u_air, v_air = doc.project_world_to_uv(
+                by_name["Airfield"].position[0],
+                by_name["Airfield"].position[2],
+                by_name["Airfield"].position[1],
+            )
+            self.assertAlmostEqual(u_air, 0.8849, places=3)
+            self.assertAlmostEqual(v_air, 0.8285, places=3)
+            # Round-trip DeprojectMapToWorld matches original world XZ
+            rx, rz = doc.deproject_uv_to_world_xz(u_air, v_air)
+            self.assertAlmostEqual(rx, 690.2, places=2)
+            self.assertAlmostEqual(rz, -1226.1, places=2)
+
+            # Airfield is inside CartographyVolume -> MAIN_MAP; Spectator (v=-0.085) is outside -> OTHER
+            self.assertEqual(by_name["Airfield"].category, LocationCategory.MAIN_MAP)
+            self.assertEqual(by_name["Spectator"].category, LocationCategory.OTHER)
+
+            # 2. Rotated CartographyVolume (+90 deg around Y): local +X points world -Z, local +Z points world +X
+            rot_map = root / "RotMap"
+            rot_map.mkdir()
+            s = math.sqrt(0.5)
+            (rot_map / "Level.hierarchy").write_text(
+                '"Items"\n[\n'
+                '\t{\n\t\t"Type" "SDG.Unturned.CartographyVolume, Assembly-CSharp"\n\t\t"Instance_ID" "1"\n'
+                '\t\t"Item"\n\t\t{\n'
+                '\t\t\t"Position" { "X" "100" "Y" "0" "Z" "200" }\n'
+                f'\t\t\t"Rotation" {{ "X" "0" "Y" "{s:.8f}" "Z" "0" "W" "{s:.8f}" }}\n'
+                '\t\t\t"Scale" { "X" "1000" "Y" "100" "Z" "2000" }\n'
+                '\t\t}\n\t}\n]\n',
+                encoding="utf-8",
+            )
+            rdoc = load_map_locations(rot_map)
+            # World point at center + (500, 0, 0) lies along rotated local +Z (distance 500 / scale 2000 = +0.25) -> u=0.5, v=0.25
+            ru, rv = rdoc.project_world_to_uv(600.0, 200.0)
+            self.assertAlmostEqual(ru, 0.5, places=4)
+            self.assertAlmostEqual(rv, 0.25, places=4)
+            wx, wz = rdoc.deproject_uv_to_world_xz(ru, rv)
+            self.assertAlmostEqual(wx, 600.0, places=2)
+            self.assertAlmostEqual(wz, 200.0, places=2)
+
+            # 3. Legacy Insane map without CartographyVolume uses exact border=128 (span = 8192 - 256 = 7936)
+            legacy_insane = root / "LegacyInsane"
+            legacy_insane.mkdir()
+            (legacy_insane / "Level.dat").write_bytes(bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 4]))
+            (legacy_insane / "Level.hierarchy").write_text('"Items"\n[\n]\n', encoding="utf-8")
+            self.assertEqual(read_level_size(legacy_insane / "Level.dat").border, 128)
+            ldoc = load_map_locations(legacy_insane)
+            lu, lv = ldoc.project_world_to_uv(3968.0, 0.0)
+            self.assertAlmostEqual(lu, 1.0, places=4)
+            self.assertAlmostEqual(lv, 0.5, places=4)
 
 
 if __name__ == "__main__":

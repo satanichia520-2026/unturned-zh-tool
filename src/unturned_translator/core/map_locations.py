@@ -16,16 +16,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-import os
+import math
 from pathlib import Path
 import re
 import struct
-import tempfile
 
-from .dat import _ENTRY, _unescape, read_dat
+from . import atomic_write_json, atomic_write_text
+from .dat import extract_dat_line_key, read_dat
 from .excel import read_xlsx, write_xlsx
-from .export import backup_file, format_dat_entry
-from .json_io import _atomic_write_json, loads_tolerant_json
+from .export import format_dat_entry
+from .json_io import loads_tolerant_json
 
 
 class LocationCategory(StrEnum):
@@ -38,23 +38,100 @@ class MapSizeInfo:
     code: int
     name: str
     size: int
+    border: int = 64
 
     @property
     def half_extent(self) -> float:
         return self.size / 2.0
 
     @property
+    def playable_span(self) -> float:
+        return float(max(1, self.size - self.border * 2))
+
+    @property
     def label(self) -> str:
         return f"{self.name} ({self.size}×{self.size})"
 
 
-_LEVEL_SIZES: dict[int, tuple[str, int]] = {
-    0: ("Tiny", 512),
-    1: ("Small", 1024),
-    2: ("Medium", 2048),
-    3: ("Large", 4096),
-    4: ("Insane", 8192),
+# Verified against SDG.Unturned.Level static constructor in Assembly-CSharp.dll
+_LEVEL_SIZES: dict[int, tuple[str, int, int]] = {
+    0: ("Tiny", 512, 16),
+    1: ("Small", 1024, 64),
+    2: ("Medium", 2048, 64),
+    3: ("Large", 4096, 64),
+    4: ("Insane", 8192, 128),
 }
+
+
+def border_for_map_size(size: int) -> int:
+    """Return Unturned's exact Level.border for a given playable map size."""
+    if size <= 512:
+        return 16
+    if size >= 8192:
+        return 128
+    return 64
+
+
+def _quat_rotate(
+    q: tuple[float, float, float, float],
+    v: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    """Rotate 3D vector ``v`` by Unity quaternion ``q = (x, y, z, w)``."""
+    qx, qy, qz, qw = q
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if norm <= 1e-12:
+        return v
+    qx /= norm
+    qy /= norm
+    qz /= norm
+    qw /= norm
+    vx, vy, vz = v
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CartographyVolume:
+    """Unturned ``SDG.Unturned.CartographyVolume`` transform defining GPS/Chart projection bounds."""
+
+    position: tuple[float, float, float]
+    rotation: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    instance_id: str | None = None
+
+    @property
+    def size_label(self) -> str:
+        return f"{int(round(abs(self.scale[0])))}×{int(round(abs(self.scale[2])))}"
+
+    def world_to_uv(self, x: float, y: float, z: float) -> tuple[float, float]:
+        """Mirror ``PlayerDashboardInformationUI.ProjectWorldPositionToMap`` using InverseTransformPoint."""
+        dx = x - self.position[0]
+        dy = y - self.position[1]
+        dz = z - self.position[2]
+        qx, qy, qz, qw = self.rotation
+        rx, _ry, rz = _quat_rotate((-qx, -qy, -qz, qw), (dx, dy, dz))
+        sx = self.scale[0] if abs(self.scale[0]) > 1e-6 else 1.0
+        sz = self.scale[2] if abs(self.scale[2]) > 1e-6 else 1.0
+        local_x = rx / sx
+        local_z = rz / sz
+        return (local_x + 0.5, 0.5 - local_z)
+
+    def uv_to_world_xz(self, u: float, v: float) -> tuple[float, float]:
+        """Mirror ``PlayerDashboardInformationUI.DeprojectMapToWorld`` using TransformPoint."""
+        lx = (u - 0.5) * self.scale[0]
+        lz = (0.5 - v) * self.scale[2]
+        wx, _wy, wz = _quat_rotate(self.rotation, (lx, 0.0, lz))
+        return (self.position[0] + wx, self.position[2] + wz)
+
+    def contains_world(self, x: float, y: float, z: float) -> bool:
+        u, v = self.world_to_uv(x, y, z)
+        return 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0
 
 
 def location_dat_key(location_name: str) -> str:
@@ -142,6 +219,27 @@ class MapLocationDocument:
     english_path: Path | None = None
     nodes_dat_version: int | None = None
     nodes_dat_parsed: bool = False
+    cartography_volume: CartographyVolume | None = None
+
+    def project_world_to_uv(self, x: float, z: float, y: float = 0.0) -> tuple[float, float]:
+        """Project Unity world coordinates into normalized [0, 1] GPS/Chart UV matching Unturned."""
+        if self.cartography_volume is not None:
+            return self.cartography_volume.world_to_uv(x, y, z)
+        if self.map_size is not None:
+            span = self.map_size.playable_span
+        else:
+            span = float(4096 - border_for_map_size(4096) * 2)
+        return (x / span + 0.5, 0.5 - z / span)
+
+    def deproject_uv_to_world_xz(self, u: float, v: float) -> tuple[float, float]:
+        """Convert normalized [0, 1] GPS/Chart UV back to world XZ coordinates matching Unturned."""
+        if self.cartography_volume is not None:
+            return self.cartography_volume.uv_to_world_xz(u, v)
+        if self.map_size is not None:
+            span = self.map_size.playable_span
+        else:
+            span = float(4096 - border_for_map_size(4096) * 2)
+        return ((u - 0.5) * span, (0.5 - v) * span)
 
     @property
     def main_count(self) -> int:
@@ -177,15 +275,6 @@ class MapLocationSaveResult:
         return self.updated_count + self.removed_count
 
 
-@dataclass(frozen=True, slots=True)
-class MapNodeFileInfo:
-    source: Path
-    relative_path: Path
-    size_bytes: int
-    kind: str  # "hierarchy" or "nodes_dat"
-    location_count: int
-
-
 def read_level_size(level_dat: Path) -> MapSizeInfo | None:
     """Read Unturned Level.dat binary header to obtain playable map size."""
     path = Path(level_dat)
@@ -201,7 +290,7 @@ def read_level_size(level_dat: Path) -> MapSizeInfo | None:
     entry = _LEVEL_SIZES.get(size_code)
     if entry is None:
         return None
-    return MapSizeInfo(code=size_code, name=entry[0], size=entry[1])
+    return MapSizeInfo(code=size_code, name=entry[0], size=entry[1], border=entry[2])
 
 
 def _find_case_insensitive_file(folder: Path, filename_lower: str) -> Path | None:
@@ -263,14 +352,81 @@ def _find_matching_brace(text: str, open_index: int) -> int:
 _LOCATION_TYPE_RE = re.compile(
     r'"Type"\s+"SDG\.Unturned\.LocationDevkitNode(?:,[^"]*)?"'
 )
+_CARTOGRAPHY_TYPE_RE = re.compile(
+    r'"Type"\s+"SDG\.Unturned\.CartographyVolume(?:,[^"]*)?"'
+)
 _INSTANCE_ID_RE = re.compile(r'"Instance_ID"\s+"([^"]*)"')
 _ITEM_OPEN_RE = re.compile(r'"Item"\s*\{')
 _POSITION_BLOCK_RE = re.compile(
     r'"Position"\s*\{[^}]*"X"\s+"([^"]*)"[^}]*"Y"\s+"([^"]*)"[^}]*"Z"\s+"([^"]*)"',
     re.S,
 )
+_ROTATION_BLOCK_RE = re.compile(
+    r'"Rotation"\s*\{[^}]*"X"\s+"([^"]*)"[^}]*"Y"\s+"([^"]*)"[^}]*"Z"\s+"([^"]*)"[^}]*"W"\s+"([^"]*)"',
+    re.S,
+)
+_SCALE_BLOCK_RE = re.compile(
+    r'"Scale"\s*\{[^}]*"X"\s+"([^"]*)"[^}]*"Y"\s+"([^"]*)"[^}]*"Z"\s+"([^"]*)"',
+    re.S,
+)
 _LOCATION_NAME_RE = re.compile(r'"LocationName"\s+"((?:\\.|[^"\\])*)"')
 _VISIBLE_RE = re.compile(r'"IsVisibleOnMap"\s+"([^"]*)"')
+
+
+def _parse_hierarchy_cartography_volume(text: str) -> CartographyVolume | None:
+    """Return the main (first) SDG.Unturned.CartographyVolume in Level.hierarchy, if present."""
+    for match in _CARTOGRAPHY_TYPE_RE.finditer(text):
+        open_brace = text.rfind("{", 0, match.start())
+        if open_brace == -1:
+            continue
+        close_brace = _find_matching_brace(text, open_brace)
+        if close_brace == -1:
+            continue
+        block = text[open_brace : close_brace + 1]
+        id_match = _INSTANCE_ID_RE.search(block)
+        instance_id = id_match.group(1) if id_match else None
+
+        item_match = _ITEM_OPEN_RE.search(block)
+        if item_match is None:
+            continue
+        item_open = open_brace + item_match.end() - 1
+        item_close = _find_matching_brace(text, item_open)
+        if item_close == -1:
+            continue
+        item_body = text[item_open : item_close + 1]
+
+        pos = (0.0, 0.0, 0.0)
+        pos_match = _POSITION_BLOCK_RE.search(item_body)
+        if pos_match:
+            try:
+                pos = (float(pos_match.group(1)), float(pos_match.group(2)), float(pos_match.group(3)))
+            except ValueError:
+                pass
+
+        rot = (0.0, 0.0, 0.0, 1.0)
+        rot_match = _ROTATION_BLOCK_RE.search(item_body)
+        if rot_match:
+            try:
+                rot = (
+                    float(rot_match.group(1)),
+                    float(rot_match.group(2)),
+                    float(rot_match.group(3)),
+                    float(rot_match.group(4)),
+                )
+            except ValueError:
+                pass
+
+        scale = (1.0, 1.0, 1.0)
+        scale_match = _SCALE_BLOCK_RE.search(item_body)
+        if scale_match:
+            try:
+                scale = (float(scale_match.group(1)), float(scale_match.group(2)), float(scale_match.group(3)))
+            except ValueError:
+                pass
+
+        if abs(scale[0]) > 1e-6 and abs(scale[2]) > 1e-6:
+            return CartographyVolume(position=pos, rotation=rot, scale=scale, instance_id=instance_id)
+    return None
 
 
 def _parse_hierarchy_text(text: str) -> list[_ParsedHierarchyLocation]:
@@ -428,6 +584,7 @@ def _classify_location(
     is_visible_on_map: bool,
     position: tuple[float, float, float],
     map_size: MapSizeInfo | None,
+    cartography_volume: CartographyVolume | None,
     source_kind: str,
 ) -> tuple[LocationCategory, str]:
     reasons: list[str] = []
@@ -437,7 +594,11 @@ def _classify_location(
         is_other = True
         reasons.append("地图隐藏 (IsVisibleOnMap=false)")
 
-    if map_size is not None:
+    if cartography_volume is not None:
+        if not cartography_volume.contains_world(position[0], position[1], position[2]):
+            is_other = True
+            reasons.append(f"超出地图测绘区域 ({cartography_volume.size_label})")
+    elif map_size is not None:
         half = map_size.half_extent
         if abs(position[0]) > half or abs(position[2]) > half:
             is_other = True
@@ -491,9 +652,11 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
             zh_by_key = {}
 
     h_locs: list[_ParsedHierarchyLocation] = []
+    cartography_volume: CartographyVolume | None = None
     if has_hierarchy:
         h_text = hierarchy_path.read_text(encoding="utf-8", errors="replace")
         h_locs = _parse_hierarchy_text(h_text)
+        cartography_volume = _parse_hierarchy_cartography_volume(h_text)
 
     legacy_parsed: tuple[int, list[_ParsedLegacyNode]] | None = None
     if has_nodes_dat:
@@ -533,6 +696,7 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
             is_visible_on_map=hloc.is_visible_on_map,
             position=hloc.position,
             map_size=map_size,
+            cartography_volume=cartography_volume,
             source_kind=source_kind,
         )
         translated = zh_by_key.get(location_dat_key(hloc.name).casefold(), "")
@@ -561,6 +725,7 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
                 is_visible_on_map=True,
                 position=lnode.position,
                 map_size=map_size,
+                cartography_volume=cartography_volume,
                 source_kind="legacy_primary",
             )
             reason = f"{reason}（旧版 Nodes.dat）"
@@ -570,6 +735,7 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
                 is_visible_on_map=True,
                 position=lnode.position,
                 map_size=map_size,
+                cartography_volume=cartography_volume,
                 source_kind="nodes_only",
             )
         translated = zh_by_key.get(location_dat_key(loc_name).casefold(), "")
@@ -602,17 +768,8 @@ def load_map_locations(map_root: Path) -> MapLocationDocument:
         english_path=english_path,
         nodes_dat_version=legacy_parsed[0] if legacy_parsed is not None else None,
         nodes_dat_parsed=legacy_parsed is not None,
+        cartography_volume=cartography_volume,
     )
-
-
-def _extract_line_key(line: str) -> str | None:
-    stripped = line.strip()
-    if not stripped or stripped.startswith("//"):
-        return None
-    match = _ENTRY.fullmatch(line)
-    if match is None:
-        return None
-    return _unescape(match.group(1)) if match.group(1) is not None else match.group(2)
 
 
 def save_map_locations(
@@ -685,7 +842,7 @@ def save_map_locations(
     removed_count = 0
 
     for line in existing_lines:
-        key = _extract_line_key(line)
+        key = extract_dat_line_key(line)
         folded = key.casefold() if key is not None else None
         if folded is not None and folded in desired_by_key:
             canon_key, new_val = desired_by_key[folded]
@@ -736,27 +893,14 @@ def save_map_locations(
     out_text = (newline.join(new_lines) + newline) if new_lines else ""
     encoding = "utf-8-sig" if has_bom else "utf-8"
 
-    backup_path: Path | None = None
-    temporary: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding=encoding,
-            newline="",
-            dir=target.parent,
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            temporary = tmp.name
-            tmp.write(out_text)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        if existed:
-            backup_path = backup_file(target)
-        os.replace(temporary, target)
-    finally:
-        if temporary and os.path.exists(temporary):
-            os.unlink(temporary)
+    backup_path = atomic_write_text(
+        target,
+        out_text,
+        encoding=encoding,
+        newline="",
+        backup=existed,
+        overwrite=True,
+    )
 
     return MapLocationSaveResult(
         updated_count=updated_count,
@@ -765,56 +909,6 @@ def save_map_locations(
         created=not existed,
         backup_path=backup_path,
     )
-
-
-def find_map_node_files(root: Path) -> list[MapNodeFileInfo]:
-    """Find map location node files (Level.hierarchy / Environment/Nodes.dat) under root (read-only helper)."""
-    base = Path(root)
-    if not base.is_dir():
-        return []
-    base_resolved = base.resolve()
-    found: list[MapNodeFileInfo] = []
-
-    for path in sorted(base.rglob("*"), key=lambda p: str(p).lower()):
-        if not path.is_file():
-            continue
-        name_lower = path.name.lower()
-        if name_lower == "level.hierarchy":
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            locs = _parse_hierarchy_text(text)
-            if locs:
-                resolved = path.resolve()
-                found.append(
-                    MapNodeFileInfo(
-                        source=resolved,
-                        relative_path=resolved.relative_to(base_resolved),
-                        size_bytes=resolved.stat().st_size,
-                        kind="hierarchy",
-                        location_count=len(locs),
-                    )
-                )
-        elif name_lower == "nodes.dat" and path.parent.name.lower() == "environment":
-            try:
-                parsed = _parse_nodes_dat_bytes(path.read_bytes())
-            except OSError:
-                continue
-            if parsed is not None:
-                loc_count = sum(1 for n in parsed[1] if n.node_type == 0)
-                if loc_count > 0:
-                    resolved = path.resolve()
-                    found.append(
-                        MapNodeFileInfo(
-                            source=resolved,
-                            relative_path=resolved.relative_to(base_resolved),
-                            size_bytes=resolved.stat().st_size,
-                            kind="nodes_dat",
-                            location_count=loc_count,
-                        )
-                    )
-    return found
 
 
 _LOC_EXCEL_HEADERS = [
@@ -950,7 +1044,7 @@ def export_map_locations_to_json(
     if include_rules:
         payload["ai_instructions"] = MAP_LOCATION_AI_INSTRUCTIONS
     payload["locations"] = items
-    _atomic_write_json(out, payload)
+    atomic_write_json(out, payload)
     return len(items), out
 
 

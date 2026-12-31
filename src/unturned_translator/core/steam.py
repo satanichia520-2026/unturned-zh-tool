@@ -200,11 +200,6 @@ def default_icons_save_dir(*, app_dir: Path | None = None, create: bool = False)
     return target
 
 
-def detect_icons_path(game_path: Path | None = None, *, app_dir: Path | None = None) -> Path | None:
-    """Return preferred Icons save directory (always sibling app Icons folder)."""
-    return default_icons_save_dir(app_dir=app_dir)
-
-
 def validate_icons_path(path_text: str) -> PathValidation:
     text = path_text.strip()
     if not text:

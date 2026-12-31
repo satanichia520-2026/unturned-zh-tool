@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import os
 import re
-import shutil
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import atomic_write_text, backup_file
 from .dat import DatEntry, read_dat
 
 
@@ -49,17 +47,6 @@ def format_dat_entry(key: str, value: str) -> str:
     if value.startswith('"') or value != value.strip():
         value = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return f"{key} {value}"
-
-
-def backup_file(target: Path) -> Path:
-    """Create a non-destructive .bak backup alongside target before overwriting."""
-    backup = target.with_name(target.name + ".bak")
-    number = 1
-    while backup.exists():
-        backup = target.with_name(target.name + f".bak{number}")
-        number += 1
-    shutil.copy2(target, backup)
-    return backup
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,26 +156,12 @@ def save_schinese(
     text = newline.join(lines) + newline
     encoding = "utf-8-sig" if english.has_bom else "utf-8"
 
-    temporary: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding=encoding,
-            newline="",
-            dir=preview.destination.parent,
-            suffix=".tmp",
-            delete=False,
-        ) as output:
-            temporary = output.name
-            output.write(text)
-            output.flush()
-            os.fsync(output.fileno())
-        if preview.destination.exists():
-            if not overwrite:
-                raise FileExistsError(f"目标已存在：{preview.destination}")
-            backup_file(preview.destination)
-        os.replace(temporary, preview.destination)
-    finally:
-        if temporary and os.path.exists(temporary):
-            os.unlink(temporary)
+    atomic_write_text(
+        preview.destination,
+        text,
+        encoding=encoding,
+        newline="",
+        backup=True,
+        overwrite=overwrite,
+    )
     return preview

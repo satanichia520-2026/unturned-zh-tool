@@ -28,9 +28,10 @@ from .core.updater import UpdateInfo, check_latest_release
 from .error_dialog import show_error_dialog
 from .manual_page import ManualPage, ManualQueueItem
 from .map_locations_page import MapLocationsPage
+from .preferences import AppPreferences
 from .settings_page import SettingsPage
 from .shortcuts import SHORTCUT_SPECS
-from .ui_style import apply_theme, load_theme_config
+from .ui_style import apply_theme
 from .update_ui import UpdateDetailDialog, UpdateNoticePopup
 from .workshop_page import WorkshopPage
 
@@ -71,8 +72,10 @@ class _FluentNavAdapter(QObject):
 class MainWindow(FluentWindow):
     def __init__(self, settings: QSettings | None = None) -> None:
         self._settings = settings or QSettings("UnturnedTranslator", "UnturnedTranslator")
-        apply_theme(load_theme_config(self._settings))
+        self.prefs = AppPreferences(self._settings)
+        apply_theme(self.prefs.theme())
         super().__init__()
+        self.prefs.setParent(self)
 
         self.setWindowTitle(f"未转变者汉化 v{__version__}")
         icon = _app_icon()
@@ -80,7 +83,7 @@ class MainWindow(FluentWindow):
             self.setWindowIcon(icon)
         self.resize(1240, 800)
         self.setMinimumSize(820, 560)
-        if saved_geom := self._settings.value("window/geometry"):
+        if saved_geom := self.prefs.window_geometry():
             self.restoreGeometry(saved_geom)
 
         # Keep solid Win11 4-layer shell colors (L0 sidebar/titlebar darker than L1 content canvas)
@@ -94,12 +97,12 @@ class MainWindow(FluentWindow):
         self.stackedWidget.setAnimationEnabled(False)
         self.tabs = _FluentNavAdapter(self)
 
-        self.manual_page = ManualPage(settings=self._settings)
-        self.workshop_page = WorkshopPage(self.manual_page, self.tabs, settings=self._settings)
-        self.comparison_page = ComparisonPage(self.manual_page, self.workshop_page, self.tabs, settings=self._settings)
-        self.map_locations_page = MapLocationsPage(settings=self._settings)
-        self.asset_browser_page = AssetBrowserPage(settings=self._settings)
-        self.settings_page = SettingsPage(settings=self._settings)
+        self.manual_page = ManualPage(settings=self._settings, preferences=self.prefs)
+        self.workshop_page = WorkshopPage(settings=self._settings, preferences=self.prefs)
+        self.comparison_page = ComparisonPage(settings=self._settings, preferences=self.prefs)
+        self.map_locations_page = MapLocationsPage(settings=self._settings, preferences=self.prefs)
+        self.asset_browser_page = AssetBrowserPage(settings=self._settings, preferences=self.prefs)
+        self.settings_page = SettingsPage(settings=self._settings, preferences=self.prefs)
 
         # FluentWindow requires unique objectName on every sub-interface
         self.workshop_page.setObjectName("workshopPage")
@@ -127,16 +130,17 @@ class MainWindow(FluentWindow):
         self._startup_update_runner = BackgroundTaskRunner(self)
         self._shortcuts: dict[str, QShortcut] = {}
 
-        self.settings_page.theme_changed.connect(self._on_theme_changed)
-        self.settings_page.preview_settings_changed.connect(self._on_preview_or_paths_changed)
-        self.settings_page.paths_changed.connect(self._on_preview_or_paths_changed)
-        self.settings_page.shortcuts_changed.connect(self.reload_shortcuts)
+        self.prefs.theme_changed.connect(self._on_theme_changed)
+        self.prefs.preview_changed.connect(self._on_preview_or_paths_changed)
+        self.prefs.paths_changed.connect(self._on_preview_or_paths_changed)
+        self.prefs.browser_prefs_changed.connect(self.asset_browser_page.apply_settings)
+        self.prefs.shortcuts_changed.connect(self.reload_shortcuts)
 
+        self.workshop_page.open_manual_requested.connect(self._open_manual_queue)
+        self.comparison_page.open_manual_requested.connect(self._open_manual_queue)
+        self.comparison_page.send_to_workshop_requested.connect(self._send_comparison_to_workshop)
         self.asset_browser_page.open_in_manual_requested.connect(self._open_asset_in_manual)
-        self.asset_browser_page.preview_toggles_synced.connect(self._on_drawer_preview_synced)
-        self.asset_browser_page.browser_prefs_synced.connect(self.settings_page.sync_external_browser_prefs)
-        self.asset_browser_page.icons_saved.connect(self.settings_page._refresh_path_status)
-        self.manual_page.icons_saved.connect(self.settings_page._refresh_path_status)
+        self.manual_page.file_saved.connect(self.workshop_page.refresh_saved_file)
         self.manual_page.file_saved.connect(self.asset_browser_page.refresh_localization_for_file)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
@@ -159,7 +163,7 @@ class MainWindow(FluentWindow):
                 self._sys_theme_listener.start()
             except Exception:  # noqa: BLE001
                 self._sys_theme_listener = None
-        if self.settings_page.auto_check_updates_enabled() and QGuiApplication.platformName() != "offscreen":
+        if self.prefs.auto_check_updates_enabled() and QGuiApplication.platformName() != "offscreen":
             QTimer.singleShot(1800, self.check_updates_on_startup)
 
     def reload_shortcuts(self) -> None:
@@ -170,7 +174,7 @@ class MainWindow(FluentWindow):
             sc.deleteLater()
         self._shortcuts.clear()
 
-        bindings = self.settings_page.shortcuts()
+        bindings = self.prefs.shortcuts()
         seq_to_actions: dict[str, list[str]] = {}
         for spec in SHORTCUT_SPECS:
             seq = bindings.get(spec.action_id, "").strip()
@@ -226,10 +230,10 @@ class MainWindow(FluentWindow):
                 self.workshop_page.scan()
                 return True
             if cur is self.manual_page:
-                self.manual_page._reload_current()
+                self.manual_page.reload_current()
                 return True
             if cur is self.comparison_page:
-                self.comparison_page._compare()
+                self.comparison_page.start_compare()
                 return True
             if cur is self.map_locations_page:
                 self.map_locations_page.scan()
@@ -258,10 +262,10 @@ class MainWindow(FluentWindow):
             self.manual_page.save_and_next()
             return True
         if action_id == "manual.prev_file" and cur is self.manual_page:
-            self.manual_page._move_queue(-1)
+            self.manual_page.prev_file()
             return True
         if action_id == "manual.next_file" and cur is self.manual_page:
-            self.manual_page._move_queue(1)
+            self.manual_page.next_file()
             return True
         if action_id == "manual.prev_entry" and cur is self.manual_page:
             self.manual_page.step_entry(-1)
@@ -273,7 +277,7 @@ class MainWindow(FluentWindow):
             if cur is self.manual_page:
                 self.manual_page.toggle_preview_mode()
                 return True
-            if cur is self.asset_browser_page and self.asset_browser_page.detail_sheet._is_open:
+            if cur is self.asset_browser_page and self.asset_browser_page.is_detail_open:
                 self.asset_browser_page.toggle_detail_preview_mode()
                 return True
             return False
@@ -283,7 +287,7 @@ class MainWindow(FluentWindow):
                 self.workshop_page.open_in_manual()
                 return True
             if cur is self.comparison_page:
-                self.comparison_page._send_to_manual()
+                self.comparison_page.send_to_manual()
                 return True
             return False
 
@@ -308,8 +312,9 @@ class MainWindow(FluentWindow):
             self.setBackgroundColor(self._normalBackgroundColor())
 
     def _on_system_theme_changed(self) -> None:
-        if self.settings_page._theme.mode == "auto":
-            apply_theme(self.settings_page._theme)
+        theme = self.prefs.theme()
+        if theme.mode == "auto":
+            apply_theme(theme)
             self._on_theme_changed()
 
     def _on_theme_changed(self) -> None:
@@ -318,6 +323,7 @@ class MainWindow(FluentWindow):
         self.comparison_page.refresh_theme()
         self.map_locations_page.refresh_theme()
         self.asset_browser_page.refresh_theme()
+        self.settings_page.refresh_theme()
         self.update_popup.apply_theme_style()
         self._updateBackgroundColor()
         self.update()
@@ -326,16 +332,19 @@ class MainWindow(FluentWindow):
         self.manual_page.apply_preview_settings()
         self.asset_browser_page.apply_settings()
 
-    def _on_drawer_preview_synced(self, en_3d: bool, en_2d: bool) -> None:
-        self.settings_page.sync_external_preview_toggles(en_3d, en_2d)
-        self.manual_page.apply_preview_settings()
+    def _open_manual_queue(self, items: list[ManualQueueItem], root_label: str, queue_title: str) -> None:
+        if self.manual_page.open_queue(items, current_index=0, root_label=root_label, queue_title=queue_title):
+            self.tabs.setCurrentWidget(self.manual_page)
+
+    def _send_comparison_to_workshop(self, new_root: Path, differences: list, summary_note: str) -> None:
+        if self.workshop_page.load_comparison_items(new_root, differences, summary_note=summary_note):
+            self.tabs.setCurrentWidget(self.workshop_page)
 
     def _open_asset_in_manual(self, english_dat: Path) -> None:
         if not english_dat.is_file():
             return
         item = ManualQueueItem(english_dat, Path(english_dat.parent.name) / english_dat.name)
-        if self.manual_page.open_queue([item], root_label=str(english_dat.parent), queue_title="资产浏览器跳转"):
-            self.tabs.setCurrentWidget(self.manual_page)
+        self._open_manual_queue([item], str(english_dat.parent), "资产浏览器跳转")
 
     def _on_tab_changed(self, _index: int) -> None:
         if self.tabs.currentWidget() is self.asset_browser_page:
@@ -352,7 +361,7 @@ class MainWindow(FluentWindow):
             if not info.has_update:
                 return
             self.settings_page.set_detected_update_hint(info)
-            ignored = str(self._settings.value("updates/ignored_version", "")).strip()
+            ignored = self.prefs.ignored_update_version()
             if ignored and ignored == info.latest_version:
                 return
             self.update_popup.show_update(info)
@@ -361,16 +370,15 @@ class MainWindow(FluentWindow):
         self._startup_update_runner.start(_work, on_finished=_done)
 
     def _show_update_dialog(self, info: UpdateInfo) -> None:
-        dialog = UpdateDetailDialog(self, info, self._settings)
+        dialog = UpdateDetailDialog(self, info, preferences=self.prefs)
         dialog.exec()
 
     def _ignore_update_version(self, latest_version: str) -> None:
-        self._settings.setValue("updates/ignored_version", latest_version)
-        self._settings.sync()
+        self.prefs.set_ignored_update_version(latest_version)
         self.show_toast(f"已忽略版本 v{latest_version} 的启动提醒", "info")
 
     def show_toast(self, message: str, tone: str = "info") -> None:
-        if not self.settings_page.toast_enabled():
+        if not self.prefs.toast_enabled():
             return
         if not self.isVisible():
             return
@@ -416,8 +424,7 @@ class MainWindow(FluentWindow):
         self.workshop_page.persist_before_close()
         self.comparison_page.persist_before_close()
         self.asset_browser_page.persist_before_close()
-        self._settings.setValue("window/geometry", self.saveGeometry())
-        self._settings.sync()
+        self.prefs.set_window_geometry(self.saveGeometry())
         super().closeEvent(event)
 
 

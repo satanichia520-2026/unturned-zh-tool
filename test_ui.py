@@ -19,7 +19,8 @@ from unturned_translator.manual_page import ManualPage
 from unturned_translator.map_locations_page import MapLocationsPage
 from unturned_translator.settings_page import SettingsPage
 from unturned_translator.ui_style import ThemeConfig, get_active_theme, load_theme_config
-from unturned_translator.workshop_page import ClearChineseDialog, SchinesePackExportDialog, WorkshopPage
+from unturned_translator.workshop_dialogs import ClearChineseDialog, SchinesePackExportDialog
+from unturned_translator.workshop_page import WorkshopPage
 
 
 class WorkflowUiTests(unittest.TestCase):
@@ -42,7 +43,13 @@ class WorkflowUiTests(unittest.TestCase):
             settings = QSettings(str(root / "state.ini"), QSettings.Format.IniFormat)
             tabs = QTabWidget()
             manual = ManualPage(settings=settings)
-            batch = WorkshopPage(manual, tabs, settings=settings)
+            batch = WorkshopPage(settings=settings)
+            batch.open_manual_requested.connect(
+                lambda items, rlabel, qtitle: tabs.setCurrentWidget(manual)
+                if manual.open_queue(items, current_index=0, root_label=rlabel, queue_title=qtitle)
+                else None
+            )
+            manual.file_saved.connect(batch.refresh_saved_file)
             tabs.addTab(batch, "批量处理")
             tabs.addTab(manual, "人工汉化")
 
@@ -120,28 +127,39 @@ class WorkflowUiTests(unittest.TestCase):
             settings = QSettings(str(root / "ui.ini"), QSettings.Format.IniFormat)
             tabs = QTabWidget()
             manual = ManualPage(settings=settings)
-            batch = WorkshopPage(manual, tabs, settings=settings)
-            compare = ComparisonPage(manual, batch, tabs, settings=settings)
+            batch = WorkshopPage(settings=settings)
+            compare = ComparisonPage(settings=settings)
+            compare.open_manual_requested.connect(
+                lambda items, rlabel, qtitle: tabs.setCurrentWidget(manual)
+                if manual.open_queue(items, current_index=0, root_label=rlabel, queue_title=qtitle)
+                else None
+            )
+            compare.send_to_workshop_requested.connect(
+                lambda nroot, diffs, note: tabs.setCurrentWidget(batch)
+                if batch.load_comparison_items(nroot, diffs, summary_note=note)
+                else None
+            )
             tabs.addTab(batch, "批量处理")
             tabs.addTab(manual, "人工汉化")
             tabs.addTab(compare, "版本对照")
 
             compare.old_path.setText(str(old))
             compare.new_path.setText(str(new))
-            compare._compare()
+            compare.start_compare()
             self.assertTrue(compare.wait_for_compare())
             self.assertEqual(compare.results.topLevelItemCount(), 4)
 
-            # One-click copy skips placeholder and copies only Items/Same
+            # One-click copy skips placeholder and copies only Items/Same (async via BackgroundTaskRunner)
             with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
-                compare._copy_old_translations()
+                compare.copy_old_translations()
+                self.assertTrue(compare.wait_for_task())
             self.assertTrue((new / "Items" / "Same" / "Schinese.dat").is_file())
             self.assertFalse((new / "Objects" / "Placeholder" / "Schinese.dat").exists())
 
             # Filter to translatable updates and send to WorkshopPage
             compare.filter_combo.setCurrentIndex(compare.filter_combo.findData("to_translate"))
             self.assertEqual(compare.results.topLevelItemCount(), 2)
-            compare._send_to_workshop()
+            compare.send_to_workshop()
             self.assertIs(tabs.currentWidget(), batch)
             self.assertFalse(batch.banner_card.isHidden())
             self.assertEqual(batch.table.rowCount(), 2)
@@ -154,7 +172,7 @@ class WorkflowUiTests(unittest.TestCase):
             tabs.setCurrentWidget(compare)
             compare.search_input.setText("Mod")
             compare.results.setCurrentItem(compare.results.topLevelItem(0))
-            compare._send_to_manual()
+            compare.send_to_manual()
             self.assertIs(tabs.currentWidget(), manual)
             # Auto-selected changed Description row, showing old English, old Chinese, and distinct new Chinese
             self.assertEqual(manual.entries.currentRow(), 1)
@@ -221,7 +239,7 @@ class WorkflowUiTests(unittest.TestCase):
             (ws / "Orphan" / "Schinese.dat").write_text("Tip 提示\n", encoding="utf-8")
 
             settings = QSettings(str(root / "exp.ini"), QSettings.Format.IniFormat)
-            batch = WorkshopPage(None, None, settings=settings)
+            batch = WorkshopPage(settings=settings)
             batch.workshop_path.setText(str(ws))
             batch.scan()
             self.assertTrue(batch.wait_for_scan())
@@ -231,8 +249,8 @@ class WorkflowUiTests(unittest.TestCase):
                 root=ws,
                 current_subfolder=Path("Items"),
                 checked_entries=[],
-                visible_entries=batch._visible_entries,
-                all_entries=batch._all_entries,
+                visible_entries=batch.visible_entries,
+                all_entries=batch.all_entries,
             )
             # Default: whole folder, skip placeholder, include orphans -> Gun + Orphan (2 files)
             self.assertTrue(dialog.radio_all.isChecked())
@@ -304,7 +322,7 @@ class WorkflowUiTests(unittest.TestCase):
             page.close()
 
             # Check SchinesePackExportDialog automatically includes map root Schinese.dat (no Level.hierarchy)
-            batch = WorkshopPage(None, None, settings=settings)
+            batch = WorkshopPage(settings=settings)
             batch.workshop_path.setText(str(map_dir))
             batch.scan()
             self.assertTrue(batch.wait_for_scan())
@@ -313,8 +331,8 @@ class WorkflowUiTests(unittest.TestCase):
                 root=map_dir,
                 current_subfolder=Path("."),
                 checked_entries=[],
-                visible_entries=batch._visible_entries,
-                all_entries=batch._all_entries,
+                visible_entries=batch.visible_entries,
+                all_entries=batch.all_entries,
             )
             rel_paths = [item.relative_path.as_posix() for item in dialog.collection.items]
             self.assertIn("Schinese.dat", rel_paths)
@@ -422,6 +440,41 @@ class WorkflowUiTests(unittest.TestCase):
 
             page._preview_window.close()
             page.close()
+
+            # Verify CartographyVolume map radar projection & title on non-square offset Insane map
+            adz_dir = root / "ADZRadar"
+            adz_dir.mkdir()
+            (adz_dir / "Level.dat").write_bytes(bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 4]))  # Insane 8192
+            (adz_dir / "Level.hierarchy").write_text(
+                '"Items"\n[\n'
+                '\t{\n\t\t"Type" "SDG.Unturned.CartographyVolume, Assembly-CSharp"\n\t\t"Instance_ID" "448"\n'
+                '\t\t"Item"\n\t\t{\n'
+                '\t\t\t"Position" { "X" "-208.4522" "Y" "-325.518" "Z" "-347.2644" }\n'
+                '\t\t\t"Rotation" { "X" "0" "Y" "0" "Z" "0" "W" "1" }\n'
+                '\t\t\t"Scale" { "X" "2334.682" "Y" "1791.001" "Z" "2675.266" }\n'
+                '\t\t}\n\t}\n'
+                '\t{\n\t\t"Type" "SDG.Unturned.LocationDevkitNode, Assembly-CSharp"\n\t\t"Instance_ID" "15"\n'
+                '\t\t"Item"\n\t\t{\n\t\t\t"Position" { "X" "690.2" "Y" "67.3" "Z" "-1226.1" }\n'
+                '\t\t\t"LocationName" "Airfield"\n\t\t\t"IsVisibleOnMap" "true"\n\t\t}\n\t}\n'
+                ']\n',
+                encoding="utf-8",
+            )
+            chart = QImage(233, 268, QImage.Format.Format_ARGB32)
+            chart.fill(QColor("#3d6148"))
+            chart.save(str(adz_dir / "Chart.png"))
+
+            adz_page = MapLocationsPage(settings=settings)
+            adz_page.map_path.setText(str(adz_dir))
+            adz_page.scan()
+            self.assertTrue(adz_page.wait_for_scan())
+            self.assertIn("测绘区 2335×2675", adz_page.summary.text())
+            adz_page.open_radar_preview()
+            self.assertIn("测绘区 2335×2675", adz_page._preview_window.windowTitle())
+            u, v = adz_page._preview_window.canvas._world_to_uv(690.2, -1226.1, 67.3)
+            self.assertAlmostEqual(u, 0.8849, places=3)
+            self.assertAlmostEqual(v, 0.8285, places=3)
+            adz_page._preview_window.close()
+            adz_page.close()
 
     def test_asset_browser_gallery_side_drawer_detail_sheet_and_jump_to_manual(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -602,7 +655,7 @@ class WorkflowUiTests(unittest.TestCase):
             self.assertTrue(win._execute_shortcut_action("global.tab_5"))
             self.assertIs(win.tabs.currentWidget(), win.asset_browser_page)
             self.assertTrue(win._execute_shortcut_action("browser.toggle_filter"))
-            self.assertTrue(win.asset_browser_page.filter_drawer._is_open)
+            self.assertTrue(win.asset_browser_page.filter_drawer.is_open)
 
             # Reset all defaults restores Ctrl+S
             sp.reset_shortcuts()
@@ -644,7 +697,7 @@ class WorkflowUiTests(unittest.TestCase):
         import json
         from unturned_translator.core.json_io import export_entries_to_json
         from unturned_translator.core.workshop import scan_workshop_entries
-        from unturned_translator.workshop_page import ExcelExportDialog, ExcelImportPreviewDialog
+        from unturned_translator.workshop_dialogs import ExcelExportDialog, ExcelImportPreviewDialog
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -699,6 +752,151 @@ class WorkflowUiTests(unittest.TestCase):
             self.assertFalse(bad_imp.ok_button.isEnabled())
             self.assertFalse(bad_imp.export_err_log_btn.isHidden())
             bad_imp.close()
+
+    def test_ui_ux_p0_p1_fixes_dark_canvas_danger_btn_font_size_esc_and_lossless_theme(self):
+        from PySide6.QtCore import QSettings
+        from PySide6.QtGui import QColor
+        from PySide6.QtWidgets import QApplication
+        from unturned_translator.app import MainWindow
+        from unturned_translator.map_preview_window import MapPreviewWindow
+        from unturned_translator.ui_style import ThemeConfig, apply_theme, contrast_ratio, get_active_palette
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            qs = QSettings(str(root / "ux_test.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=qs)
+            win.resize(1120, 760)
+            win.show()
+            QApplication.processEvents()
+
+            # P0 #3: Font size propagates to Fluent controls (PushButton / LineEdit / ComboBox)
+            apply_theme(ThemeConfig(mode="dark", accent="#0078d4", font_size=12))
+            win._on_theme_changed()
+            QApplication.processEvents()
+            self.assertEqual(win.workshop_page.clear_zh_btn.font().pixelSize(), 12)
+            self.assertEqual(win.workshop_page.workshop_path.font().pixelSize(), 12)
+            self.assertEqual(win.workshop_page.status_filter.font().pixelSize(), 12)
+
+            # P0 #1: AssetBrowserPage grid_view canvas is dark (NOT pure white #ffffff) in Dark Mode
+            ab = win.asset_browser_page
+            win.tabs.setCurrentWidget(ab)
+            ab.view_stack.setCurrentIndex(0)
+            QApplication.processEvents()
+            grid_img = ab.grid_view.viewport().grab().toImage()
+            sample_px = grid_img.pixelColor(min(10, grid_img.width() - 1), min(10, grid_img.height() - 1))
+            self.assertLess(sample_px.red(), 80, f"Dark grid_view leaked bright pixel {sample_px.name()}")
+
+            # P0 #2: Danger button renders distinct red in Dark Mode and Light Mode
+            win.tabs.setCurrentWidget(win.workshop_page)
+            QApplication.processEvents()
+            dark_danger = win.workshop_page.clear_zh_btn.grab().toImage().pixelColor(8, 16)
+            dark_neutral = win.workshop_page.export_pack_btn.grab().toImage().pixelColor(8, 16)
+            self.assertNotEqual(dark_danger.name(), dark_neutral.name())
+            self.assertGreater(dark_danger.red(), dark_danger.blue())
+
+            # P1: High-contrast Dark Mode link & accent_text tokens (>= 4.6:1)
+            pal = get_active_palette()
+            self.assertGreaterEqual(contrast_ratio(pal.link_color, pal.card_bg), 4.6)
+            self.assertGreaterEqual(contrast_ratio(pal.accent_text, pal.card_bg), 4.6)
+            self.assertIn(pal.link_color, win.settings_page.repo_link_label.text())
+
+            # P0 #4: SegmentedProgressBar tooltip populated and does not crash at 14px bold
+            win.workshop_page.progress_bar.set_counts(translated=100, partial=0, placeholder=0, needs_check=0, total=100)
+            self.assertIn("已翻译 100", win.workshop_page.progress_bar.toolTip())
+
+            # P1: ManualPage translation_text disabled before loading any file
+            self.assertFalse(win.manual_page.translation_text.isEnabled())
+
+            # P1: AssetBrowserPage unified Esc closes filter_drawer first, then detail_sheet
+            win.tabs.setCurrentWidget(ab)
+            ab.detail_sheet._is_open = True
+            ab.detail_sheet._closing = False
+            ab.detail_sheet.show()
+            ab.filter_drawer._is_open = True
+            ab.filter_drawer._closing = False
+            ab.filter_drawer.show()
+            ab._dismiss_top_overlay()
+            self.assertTrue(ab.filter_drawer._closing or not ab.filter_drawer._is_open)
+            self.assertTrue(ab.detail_sheet._is_open and not ab.detail_sheet._closing)
+            ab.filter_drawer._is_open = False
+            ab.filter_drawer._closing = False
+            ab._dismiss_top_overlay()
+            self.assertTrue(ab.detail_sheet._closing or not ab.detail_sheet._is_open)
+
+            # P1: Responsive minimum widths fit cleanly inside window bounds
+            self.assertLessEqual(ab.minimumSizeHint().width(), 772)
+            radar = MapPreviewWindow(win)
+            self.assertLessEqual(radar.minimumSizeHint().width(), 620)
+            radar.close()
+            self.assertGreaterEqual(win.update_popup.minimumWidth(), 360)
+
+            # Restore default light mode for clean teardown
+            apply_theme(ThemeConfig(mode="light", accent="#0078d4", font_size=13))
+            win.close()
+
+    def test_async_workshop_batch_operations_and_main_window_signal_coordination(self):
+        import json
+        from PySide6.QtWidgets import QDialog, QFileDialog
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ws = root / "AsyncMod"
+            (ws / "Items" / "Blade").mkdir(parents=True)
+            (ws / "Items" / "Blade" / "English.dat").write_text("Name Blade\nDescription Sharp.\n", encoding="utf-8")
+
+            settings = QSettings(str(root / "async_ws.ini"), QSettings.Format.IniFormat)
+            settings.setValue("paths/auto_detected_once", True)
+            win = MainWindow(settings=settings)
+            batch = win.workshop_page
+            batch.workshop_path.setText(str(ws))
+            batch.scan()
+            self.assertTrue(batch.wait_for_scan())
+            self.assertEqual(batch.table.rowCount(), 1)
+
+            # MainWindow signal seam routes WorkshopPage -> ManualPage cleanly
+            batch.table.selectRow(0)
+            batch.open_in_manual()
+            self.assertIs(win.tabs.currentWidget(), win.manual_page)
+
+            # Async JSON export via WorkshopPage._runner
+            out_json = root / "exported_zh.json"
+            with (
+                patch("unturned_translator.workshop_page.ExcelExportDialog.exec", return_value=QDialog.DialogCode.Accepted),
+                patch("unturned_translator.workshop_page.ExcelExportDialog.selected_format", return_value="json"),
+                patch.object(QFileDialog, "getSaveFileName", return_value=(str(out_json), "JSON")),
+                patch.object(QMessageBox, "information"),
+            ):
+                batch.export_excel()
+                self.assertTrue(batch.wait_for_task())
+            self.assertTrue(out_json.is_file())
+
+            # Translate JSON & run async import -> writes Schinese.dat and refreshes table to 已翻译
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            payload["files"][0]["entries"]["Name"]["zh"] = "长刃"
+            payload["files"][0]["entries"]["Description"]["zh"] = "锋利。"
+            out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            with (
+                patch.object(QFileDialog, "getOpenFileNames", return_value=([str(out_json)], "JSON")),
+                patch("unturned_translator.workshop_page.ExcelImportPreviewDialog.exec", return_value=QDialog.DialogCode.Accepted),
+                patch.object(QMessageBox, "information"),
+            ):
+                batch.import_excel()
+                self.assertTrue(batch.wait_for_task())
+            self.assertEqual(batch.table.item(0, 2).text(), "已翻译")
+            self.assertEqual(read_dat(ws / "Items" / "Blade" / "Schinese.dat").by_key()["name"].value, "长刃")
+
+            # Async batch clear -> deletes Schinese.dat and refreshes table back to 未翻译
+            with (
+                patch("unturned_translator.workshop_page.ClearChineseDialog.exec", return_value=QDialog.DialogCode.Accepted),
+                patch.object(QMessageBox, "information"),
+            ):
+                batch.clear_chinese_files()
+                self.assertTrue(batch.wait_for_task())
+            self.assertFalse((ws / "Items" / "Blade" / "Schinese.dat").exists())
+            self.assertEqual(batch.table.item(0, 2).text(), "未翻译（无中文文件）")
+
+            win.close()
 
 
 if __name__ == "__main__":

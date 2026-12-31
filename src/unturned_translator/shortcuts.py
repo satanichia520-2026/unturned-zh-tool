@@ -50,12 +50,12 @@ SHORTCUT_SPECS: tuple[ShortcutSpec, ...] = (
         "global",
         "快速定位到当前页面的关键词搜索输入框",
     ),
-    ShortcutSpec("global.tab_1", "global", "切换到「批量处理」", "Alt+1", "global", "跳转到第 1 个标签页"),
-    ShortcutSpec("global.tab_2", "global", "切换到「人工汉化」", "Alt+2", "global", "跳转到第 2 个标签页"),
-    ShortcutSpec("global.tab_3", "global", "切换到「版本对照」", "Alt+3", "global", "跳转到第 3 个标签页"),
-    ShortcutSpec("global.tab_4", "global", "切换到「地图地名汉化」", "Alt+4", "global", "跳转到第 4 个标签页"),
-    ShortcutSpec("global.tab_5", "global", "切换到「资产浏览器」", "Alt+5", "global", "跳转到第 5 个标签页"),
-    ShortcutSpec("global.tab_6", "global", "切换到「设置」", "Alt+6", "global", "跳转到第 6 个标签页"),
+    ShortcutSpec("global.tab_1", "global", "切换到「批量处理」", "Alt+1", "global", "跳转到第 1 个功能页"),
+    ShortcutSpec("global.tab_2", "global", "切换到「人工汉化」", "Alt+2", "global", "跳转到第 2 个功能页"),
+    ShortcutSpec("global.tab_3", "global", "切换到「版本对照」", "Alt+3", "global", "跳转到第 3 个功能页"),
+    ShortcutSpec("global.tab_4", "global", "切换到「地图地名汉化」", "Alt+4", "global", "跳转到第 4 个功能页"),
+    ShortcutSpec("global.tab_5", "global", "切换到「资产浏览器」", "Alt+5", "global", "跳转到第 5 个功能页"),
+    ShortcutSpec("global.tab_6", "global", "切换到「设置」", "Alt+6", "global", "跳转到第 6 个功能页"),
     # Manual page actions
     ShortcutSpec(
         "manual.save_next",

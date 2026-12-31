@@ -11,18 +11,17 @@ from pathlib import Path
 import platform
 import re
 import sys
-import tempfile
 import threading
 import traceback
 from typing import Any
 
 from .. import __version__
+from . import atomic_write_text
 
 _LOCK = threading.RLock()
 _INITIALIZED = False
 _LOG_FILE_PATH: Path | None = None
 _RECENT_LOGS: deque[str] = deque(maxlen=600)
-_LAST_BG_TRACEBACK: str = ""
 _LOGGER = logging.getLogger("unturned_translator")
 
 _WIN_USER_RE = re.compile(r"([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\r\n\"'<>]+)", re.IGNORECASE)
@@ -102,20 +101,6 @@ def init_logging() -> Path | None:
 def get_log_file_path() -> Path | None:
     init_logging()
     return _LOG_FILE_PATH
-
-
-def set_last_background_traceback(tb_text: str) -> None:
-    global _LAST_BG_TRACEBACK
-    with _LOCK:
-        _LAST_BG_TRACEBACK = tb_text.strip()
-
-
-def consume_last_background_traceback() -> str:
-    global _LAST_BG_TRACEBACK
-    with _LOCK:
-        tb = _LAST_BG_TRACEBACK
-        _LAST_BG_TRACEBACK = ""
-        return tb
 
 
 def _format_context(context: dict[str, Any] | None) -> str:
@@ -304,25 +289,7 @@ def export_diagnostic_log(output_path: Path, report_text: str) -> Path:
     out = Path(output_path)
     if out.suffix.lower() not in {".log", ".txt"}:
         out = out.with_suffix(".log")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_name = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            newline="\n",
-            dir=out.parent,
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_name = tmp.name
-            tmp.write(report_text)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp_name, out)
-    finally:
-        if tmp_name and os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+    atomic_write_text(out, report_text, encoding="utf-8", newline="\n", backup=False, overwrite=True)
     return out
 
 

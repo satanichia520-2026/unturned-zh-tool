@@ -575,14 +575,6 @@ class OffscreenIconRenderer:
         self._saver.submit(img, dest_path, on_saved=on_saved)
         return img
 
-    def render_and_save(self, data: AssetPreviewData, dest_path: Path) -> Path | None:
-        """Synchronously render data to transparent PNG and save atomically to dest_path."""
-        img = self.render_image(data)
-        if img is None or img.isNull():
-            return None
-        raw, w, h = _qimage_to_rgba_bytes(img)
-        return Path(dest_path) if _write_png_atomic(raw, w, h, Path(dest_path)) else None
-
     def flush_saves(self, timeout: float = 3.0) -> None:
         self._saver.flush(timeout=timeout)
 

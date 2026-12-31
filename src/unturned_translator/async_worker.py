@@ -2,29 +2,49 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 from qfluentwidgets import IndeterminateProgressBar, ProgressBar, TransparentPushButton
 
 from .core import OperationCancelled
-from .core.diagnostics import log_error, set_last_background_traceback
+from .core.diagnostics import log_error
+
+
+def _invoke_failed_callback(cb: Callable[..., Any], message: str, tb_text: str) -> None:
+    """Pass (message, tb_text) to 2-arg handlers, or (message,) to legacy 1-arg handlers."""
+    try:
+        params = list(inspect.signature(cb).parameters.values())
+    except (TypeError, ValueError):
+        cb(message, tb_text)
+        return
+    has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+    positional = [
+        p for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if has_varargs or len(positional) >= 2:
+        cb(message, tb_text)
+    else:
+        cb(message)
 
 
 class BackgroundTaskRunner(QObject):
-    """Manages one active background task at a time with re-entrancy protection and cancellation."""
+    """Manages background work with per-task traceback delivery, cancellation, and reject/latest_wins modes."""
 
     _sig_progress = Signal(int, int, int, str)
     _sig_finished = Signal(int, object)
-    _sig_failed = Signal(int, str)
+    _sig_failed = Signal(int, str, str)
     _sig_cancelled = Signal(int)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._thread: threading.Thread | None = None
+        self._retired_threads: list[threading.Thread] = []
         self._cancel_event: threading.Event | None = None
         self._running = False
         self._seq = 0
@@ -54,6 +74,7 @@ class BackgroundTaskRunner(QObject):
         self._running = False
         self._cancel_event = None
         self._thread = None
+        self._retired_threads = [t for t in self._retired_threads if t.is_alive()]
         return cbs
 
     def _on_finished(self, seq: int, result: Any) -> None:
@@ -61,10 +82,10 @@ class BackgroundTaskRunner(QObject):
         if cbs and cbs.get("finished") is not None:
             cbs["finished"](result)
 
-    def _on_failed(self, seq: int, message: str) -> None:
+    def _on_failed(self, seq: int, message: str, tb_text: str) -> None:
         cbs = self._clear_run(seq)
         if cbs and cbs.get("failed") is not None:
-            cbs["failed"](message)
+            _invoke_failed_callback(cbs["failed"], message, tb_text)
 
     def _on_cancelled(self, seq: int) -> None:
         cbs = self._clear_run(seq)
@@ -77,12 +98,24 @@ class BackgroundTaskRunner(QObject):
         *,
         on_progress: Callable[[int, int, str], None] | None = None,
         on_finished: Callable[[Any], None] | None = None,
-        on_failed: Callable[[str], None] | None = None,
+        on_failed: Callable[..., None] | None = None,
         on_cancelled: Callable[[], None] | None = None,
+        mode: Literal["reject", "latest_wins"] = "reject",
     ) -> bool:
-        """Start a background task. Returns False if a task is already running (blocks double-click)."""
+        """Start a background task.
+
+        - ``mode="reject"`` (default): returns False if a task is already running (blocks double-click).
+        - ``mode="latest_wins"``: cancels any running task, supersedes its sequence id so stale
+          callbacks are silently dropped, and immediately launches the new task.
+        """
         if self._running:
-            return False
+            if mode != "latest_wins":
+                return False
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            if self._thread is not None and self._thread.is_alive():
+                self._retired_threads = [t for t in self._retired_threads if t.is_alive()]
+                self._retired_threads.append(self._thread)
 
         self._running = True
         self._seq += 1
@@ -117,9 +150,8 @@ class BackgroundTaskRunner(QObject):
                 return
             except Exception as exc:  # noqa: BLE001
                 tb_text = log_error("BackgroundTask", str(exc) or type(exc).__name__, exc=exc)
-                set_last_background_traceback(tb_text)
                 try:
-                    self._sig_failed.emit(run_seq, str(exc) or f"{type(exc).__name__}")
+                    self._sig_failed.emit(run_seq, str(exc) or f"{type(exc).__name__}", tb_text)
                 except RuntimeError:
                     pass
                 return
@@ -142,9 +174,17 @@ class BackgroundTaskRunner(QObject):
             self._cancel_event.set()
 
     def stop_and_wait(self, timeout_ms: int = 3000) -> None:
-        """Cancel active task and wait for it to finish cleanly."""
+        """Cancel active task and wait for active & superseded threads to finish cleanly."""
         self.cancel()
         self.wait_until_idle(timeout_ms)
+        deadline = time.monotonic() + max(0.05, timeout_ms / 1000.0)
+        for retired in list(self._retired_threads):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            if retired.is_alive():
+                retired.join(timeout=min(0.05, rem))
+        self._retired_threads = [t for t in self._retired_threads if t.is_alive()]
 
     def wait_until_idle(self, timeout_ms: int = 10000) -> bool:
         """Wait for the active task to complete while pumping Qt events (for tests or clean shutdown)."""
@@ -155,6 +195,7 @@ class BackgroundTaskRunner(QObject):
                 thread.join(timeout=0.015)
             QCoreApplication.processEvents()
         QCoreApplication.processEvents()
+        self._retired_threads = [t for t in self._retired_threads if t.is_alive()]
         return not self._running
 
 
